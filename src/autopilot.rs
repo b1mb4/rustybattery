@@ -959,6 +959,145 @@ pub fn is_eligible_for_autofreeze(cfg: &AutopilotConfig, app_name: &str, categor
     matches!(category, "Browser" | "Productivity" | "App")
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct AppAutopilotExplanation {
+    pub app_name: String,
+    pub category: String,
+    pub live_power_w: f64,
+    pub live_cpu_pct: f64,
+    pub is_focused: bool,
+    pub is_frozen: bool,
+    pub status: String,
+}
+
+/// Returns a clear human-readable explanation of why Smart Saver would freeze, count down,
+/// or skip an application right now (`battery autopilot explain` and TUI App Inspector).
+#[allow(clippy::too_many_arguments)]
+pub fn explain_app_freeze_decision(
+    cfg: &AutopilotConfig,
+    app_name: &str,
+    category: &str,
+    is_focused: bool,
+    is_frozen: bool,
+    live_power_w: f64,
+    live_cpu_pct: f64,
+    guard_reason: Option<&'static str>,
+) -> String {
+    if is_frozen {
+        return "Frozen (0% CPU deep sleep — focus or press [z] to resume)".to_string();
+    }
+    if !cfg.enabled {
+        return "Smart Saver disabled".to_string();
+    }
+    if is_app_whitelisted(cfg, app_name) {
+        return "Protected (whitelisted)".to_string();
+    }
+    if !is_eligible_for_autofreeze(cfg, app_name, category) {
+        if !cfg.freeze_allowlist.is_empty() {
+            return "Skipped (not in freeze_allowlist)".to_string();
+        }
+        return format!("Protected ({category})");
+    }
+    if is_focused {
+        return "Focused (active foreground window)".to_string();
+    }
+    if let Some(reason) = guard_reason {
+        return format!("Blocked by guard: {reason}");
+    }
+    let above_threshold =
+        live_power_w >= cfg.idle_power_threshold_w || live_cpu_pct >= 3.5;
+    if !cfg.auto_freeze_enabled {
+        if above_threshold {
+            return "Would freeze if auto_freeze_enabled=true".to_string();
+        }
+        return "Auto-freeze OFF (below threshold)".to_string();
+    }
+    if above_threshold {
+        format!(
+            "Eligible (freezes after {}m unfocused on battery)",
+            cfg.idle_freeze_mins
+        )
+    } else {
+        format!(
+            "Idle below threshold ({:.2}W < {:.2}W, CPU {:.1}% < 3.5%)",
+            live_power_w, cfg.idle_power_threshold_w, live_cpu_pct
+        )
+    }
+}
+
+/// Evaluates freeze eligibility and active guard blockers for all currently active apps.
+pub fn explain_all_apps(
+    cfg: &AutopilotConfig,
+    deltas: &[AppDeltaUsage],
+) -> Vec<AppAutopilotExplanation> {
+    let mut out = Vec::new();
+    for d in deltas {
+        if d.category == "System" && d.pids_count == 0 {
+            continue;
+        }
+        let guard = if !d.is_frozen
+            && !d.is_focused
+            && !is_app_whitelisted(cfg, &d.app_name)
+            && is_eligible_for_autofreeze(cfg, &d.app_name, &d.category)
+        {
+            let dirs = find_app_cgroup_dirs(&d.app_name);
+            check_freeze_guards(&d.app_name, &dirs)
+        } else {
+            None
+        };
+        let status = explain_app_freeze_decision(
+            cfg,
+            &d.app_name,
+            &d.category,
+            d.is_focused,
+            d.is_frozen,
+            d.live_power_w,
+            d.live_cpu_pct,
+            guard,
+        );
+        out.push(AppAutopilotExplanation {
+            app_name: d.app_name.clone(),
+            category: d.category.clone(),
+            live_power_w: d.live_power_w,
+            live_cpu_pct: d.live_cpu_pct,
+            is_focused: d.is_focused,
+            is_frozen: d.is_frozen,
+            status,
+        });
+    }
+    out
+}
+
+/// Explains Smart Saver status for a single TUI `AppSummaryRow`.
+pub fn explain_app_summary_row(
+    cfg: &AutopilotConfig,
+    row: &crate::db::AppSummaryRow,
+) -> String {
+    if row.pids_count == 0 && !row.is_frozen {
+        return "Not currently running".to_string();
+    }
+    let guard = if !row.is_frozen
+        && !row.is_focused
+        && !is_app_whitelisted(cfg, &row.app_name)
+        && is_eligible_for_autofreeze(cfg, &row.app_name, &row.category)
+    {
+        let dirs = find_app_cgroup_dirs(&row.app_name);
+        check_freeze_guards(&row.app_name, &dirs)
+    } else {
+        None
+    };
+    explain_app_freeze_decision(
+        cfg,
+        &row.app_name,
+        &row.category,
+        row.is_focused,
+        row.is_frozen,
+        row.live_power_w,
+        row.live_cpu_pct,
+        guard,
+    )
+}
+
 fn send_autopilot_notification(summary: &str, body: &str) {
     if !load_autopilot_config().notifications_enabled {
         return;
@@ -1171,5 +1310,73 @@ Waterfox = 12.5
         }];
         ap.evaluate_with_actions(&db, &snap, &active_focused_delta, &cfg, &RealSystemActions);
         assert!(!ap.unfocused_since.contains_key("ClosedApp"));
+    }
+
+    #[test]
+    fn explain_app_freeze_decision_reports_exact_blocker_or_eligibility() {
+        let mut cfg = AutopilotConfig {
+            enabled: true,
+            auto_freeze_enabled: true,
+            idle_freeze_mins: 10,
+            idle_power_threshold_w: 0.85,
+            whitelist: vec!["Spotify".to_string()],
+            ..AutopilotConfig::default()
+        };
+        assert!(explain_app_freeze_decision(
+            &cfg,
+            "Spotify",
+            "Audio & Media",
+            false,
+            false,
+            2.0,
+            10.0,
+            None
+        )
+        .contains("whitelisted"));
+        assert!(explain_app_freeze_decision(
+            &cfg,
+            "Ghostty",
+            "Terminal",
+            false,
+            false,
+            2.0,
+            10.0,
+            None
+        )
+        .contains("Protected"));
+        assert!(explain_app_freeze_decision(
+            &cfg,
+            "Waterfox",
+            "Browser",
+            false,
+            false,
+            2.5,
+            8.0,
+            Some("holds GNOME session idle/suspend inhibitor")
+        )
+        .contains("GNOME session"));
+        assert!(explain_app_freeze_decision(
+            &cfg,
+            "Obsidian",
+            "Productivity",
+            false,
+            false,
+            1.5,
+            5.0,
+            None
+        )
+        .starts_with("Eligible"));
+        cfg.auto_freeze_enabled = false;
+        assert!(explain_app_freeze_decision(
+            &cfg,
+            "Obsidian",
+            "Productivity",
+            false,
+            false,
+            1.5,
+            5.0,
+            None
+        )
+        .contains("auto_freeze_enabled=true"));
     }
 }

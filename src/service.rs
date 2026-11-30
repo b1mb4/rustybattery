@@ -243,6 +243,7 @@ pub fn run_daemon(interval_secs: u64) -> Result<()> {
             let _ = write_cached_status(&snap, &deltas);
             notif_monitor.evaluate(&snap, &deltas);
             notif_monitor.evaluate_budgets(&db, &snap);
+            notif_monitor.evaluate_anomalies(&db, &snap, &deltas);
             autopilot.evaluate(&db, &snap, &deltas);
             prev_snap = Some(snap);
         }

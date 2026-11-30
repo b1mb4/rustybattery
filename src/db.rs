@@ -1110,6 +1110,27 @@ impl Database {
         .unwrap_or_default()
     }
 
+    /// Returns an app's historical average active power draw (Watts) over `since_ts..now`
+    /// when at least 3 minutes of active telemetry exists (used for background spike detection).
+    pub fn get_app_avg_active_power_w(&self, app_name: &str, since_ts: i64) -> Option<f64> {
+        let bucket_cutoff = (since_ts / 300) * 300;
+        let (energy_wh, active_secs): (f64, f64) = self
+            .conn
+            .query_row(
+                "SELECT COALESCE(SUM(energy_wh), 0.0), COALESCE(SUM(active_secs), 0.0)
+                 FROM app_usage_buckets
+                 WHERE app_name = ?1 AND bucket_ts >= ?2 AND active_secs > 0",
+                params![app_name, bucket_cutoff],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .ok()?;
+        if active_secs >= 180.0 && energy_wh > 0.0 {
+            Some((energy_wh * 3600.0) / active_secs)
+        } else {
+            None
+        }
+    }
+
     /// Downsamples old raw samples to 1/minute and deletes data past the configured retention window.
     pub fn prune(&self, now_ts: i64) -> Result<PruneReport> {
         let retention_days = crate::autopilot::load_autopilot_config().retention_days;

@@ -1,13 +1,32 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 type GuardCacheMap = HashMap<String, (Instant, Option<&'static str>)>;
 static GUARD_CACHE: Mutex<Option<GuardCacheMap>> = Mutex::new(None);
 const GUARD_CACHE_TTL: Duration = Duration::from_secs(30);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SystemdInhibitorEntry {
+    pub who: String,
+    pub pid: u32,
+    pub comm: String,
+}
+
+#[derive(Debug, Default)]
+struct SystemGuardSnapshot {
+    pactl_sink_inputs: Option<String>,
+    pactl_source_outputs: Option<String>,
+    playerctl_status: Option<String>,
+    systemd_inhibitors: Vec<SystemdInhibitorEntry>,
+    gnome_inhibitor_apps: HashSet<String>,
+}
+
+static SNAPSHOT_CACHE: Mutex<Option<(Instant, Arc<SystemGuardSnapshot>)>> = Mutex::new(None);
+const SNAPSHOT_TTL: Duration = Duration::from_secs(15);
 
 /// Walks `PPid` from the current process up to PID 1 and returns `true` if any ancestor
 /// process normalizes to `target_app_name`. Prevents freezing the terminal hosting `battery`.
@@ -164,18 +183,131 @@ pub fn parse_playerctl_playing_for_app(output: &str, app_name: &str) -> bool {
     false
 }
 
-fn has_active_mpris_playback(app_name: &str) -> bool {
-    let Ok(out) = Command::new("playerctl")
-        .args(["-a", "-f", "{{playerName}}\t{{status}}", "status"])
-        .output()
-    else {
-        return false;
-    };
-    out.status.success()
-        && parse_playerctl_playing_for_app(&String::from_utf8_lossy(&out.stdout), app_name)
+/// Parses `systemd-inhibit --list --no-legend --no-pager` rows into structured `(who, pid, comm)`
+/// entries so guard matching uses exact PID / normalized app names instead of substring search.
+pub fn parse_systemd_inhibit_list(text: &str) -> Vec<SystemdInhibitorEntry> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with("WHO ")
+            || trimmed.ends_with("inhibitors listed.")
+            || trimmed.starts_with("No inhibitors")
+        {
+            continue;
+        }
+        let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+        if tokens.len() < 5 {
+            continue;
+        }
+        // Locate `<UID:u32> <USER> <PID:u32> <COMM>` so multi-word WHO values like "GNOME Shell" parse cleanly.
+        for i in 1..tokens.len().saturating_sub(3) {
+            if tokens[i].parse::<u32>().is_ok() {
+                if let Ok(pid) = tokens[i + 2].parse::<u32>() {
+                    let who = tokens[..i].join(" ");
+                    let comm = tokens[i + 3].to_string();
+                    if !who.is_empty() {
+                        out.push(SystemdInhibitorEntry { who, pid, comm });
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    out
 }
 
-fn has_desktop_idle_inhibitor() -> bool {
+/// Matches a `systemd-inhibit` entry list against a specific app by exact PID or normalized name.
+pub fn matches_systemd_inhibitor(
+    entries: &[SystemdInhibitorEntry],
+    app_name: &str,
+    pids: &HashSet<u32>,
+) -> bool {
+    let target = app_name.trim();
+    if target.is_empty() {
+        return false;
+    }
+    for e in entries {
+        if pids.contains(&e.pid) {
+            return true;
+        }
+        if e.who.eq_ignore_ascii_case(target) {
+            return true;
+        }
+        if let Some((norm_comm, _)) = crate::apps::normalize_cgroup_unit(&e.comm, "app") {
+            if norm_comm.eq_ignore_ascii_case(target) {
+                return true;
+            }
+        }
+        if let Some((norm_who, _)) = crate::apps::normalize_cgroup_unit(&e.who, "app") {
+            if norm_who.eq_ignore_ascii_case(target) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Extracts GNOME SessionManager inhibitor object paths from `GetInhibitors()` GVariant output.
+pub fn parse_gnome_inhibitor_paths(raw: &str) -> Vec<String> {
+    let mut paths = Vec::new();
+    let mut rest = raw;
+    while let Some(start) = rest.find('\'') {
+        rest = &rest[start + 1..];
+        let Some(end) = rest.find('\'') else {
+            break;
+        };
+        let candidate = &rest[..end];
+        if candidate.starts_with("/org/gnome/SessionManager/Inhibitor") {
+            paths.push(candidate.to_string());
+        }
+        rest = &rest[end + 1..];
+    }
+    paths
+}
+
+/// Parses a single-string GVariant tuple like `('net.waterfox.waterfox',)` from `gdbus`.
+pub fn parse_gnome_gvariant_string(raw: &str) -> Option<String> {
+    let start = raw.find('\'')?;
+    let rest = &raw[start + 1..];
+    let end = rest.rfind('\'')?;
+    let val = rest[..end].trim();
+    (!val.is_empty()).then(|| val.to_string())
+}
+
+/// Parses a `uint32` GVariant tuple like `(uint32 8,)` or `(4,)` from `gdbus`.
+pub fn parse_gnome_gvariant_u32(raw: &str) -> Option<u32> {
+    let inner = raw
+        .trim()
+        .trim_start_matches('(')
+        .trim_end_matches(')')
+        .trim_end_matches(',')
+        .trim();
+    inner.split_whitespace().last()?.parse::<u32>().ok()
+}
+
+/// Normalizes a GNOME inhibitor `app_id` (reverse-DNS like `net.waterfox.waterfox` or executable
+/// path like `/.../antigravity`) into the canonical RustyBattery app name.
+pub fn normalize_inhibitor_app_id(raw_app_id: &str) -> Option<String> {
+    let trimmed = raw_app_id.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let candidate = if trimmed.contains('/') {
+        Path::new(trimmed)
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| trimmed.to_string())
+    } else {
+        trimmed.to_string()
+    };
+    crate::apps::normalize_cgroup_unit(&candidate, "app")
+        .map(|(name, _)| name)
+        .or(Some(candidate))
+}
+
+fn collect_gnome_inhibitor_apps() -> HashSet<String> {
+    let mut apps = HashSet::new();
     let Ok(out) = Command::new("gdbus")
         .args([
             "call",
@@ -185,17 +317,123 @@ fn has_desktop_idle_inhibitor() -> bool {
             "--object-path",
             "/org/gnome/SessionManager",
             "--method",
-            "org.gnome.SessionManager.IsInhibited",
-            "8",
+            "org.gnome.SessionManager.GetInhibitors",
         ])
         .output()
     else {
-        return false;
+        return apps;
     };
-    out.status.success() && String::from_utf8_lossy(&out.stdout).contains("true")
+    if !out.status.success() {
+        return apps;
+    }
+
+    for obj_path in parse_gnome_inhibitor_paths(&String::from_utf8_lossy(&out.stdout))
+        .into_iter()
+        .take(32)
+    {
+        let flags_ok = Command::new("gdbus")
+            .args([
+                "call",
+                "--session",
+                "--dest",
+                "org.gnome.SessionManager",
+                "--object-path",
+                &obj_path,
+                "--method",
+                "org.gnome.SessionManager.Inhibitor.GetFlags",
+            ])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| parse_gnome_gvariant_u32(&String::from_utf8_lossy(&o.stdout)))
+            // Bit 4 = inhibit suspend, bit 8 = inhibit idle
+            .is_some_and(|flags| (flags & 12) != 0);
+        if !flags_ok {
+            continue;
+        }
+        if let Ok(app_out) = Command::new("gdbus")
+            .args([
+                "call",
+                "--session",
+                "--dest",
+                "org.gnome.SessionManager",
+                "--object-path",
+                &obj_path,
+                "--method",
+                "org.gnome.SessionManager.Inhibitor.GetAppId",
+            ])
+            .output()
+        {
+            if app_out.status.success() {
+                if let Some(raw_id) =
+                    parse_gnome_gvariant_string(&String::from_utf8_lossy(&app_out.stdout))
+                {
+                    if let Some(norm) = normalize_inhibitor_app_id(&raw_id) {
+                        apps.insert(norm.to_lowercase());
+                    }
+                    apps.insert(raw_id.to_lowercase());
+                }
+            }
+        }
+    }
+    apps
+}
+
+fn get_system_guard_snapshot() -> Arc<SystemGuardSnapshot> {
+    if let Ok(guard) = SNAPSHOT_CACHE.lock() {
+        if let Some((ts, snap)) = &*guard {
+            if ts.elapsed() < SNAPSHOT_TTL {
+                return Arc::clone(snap);
+            }
+        }
+    }
+
+    let pactl_sink_inputs = Command::new("pactl")
+        .args(["list", "sink-inputs"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).to_string());
+
+    let pactl_source_outputs = Command::new("pactl")
+        .args(["list", "source-outputs"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).to_string());
+
+    let playerctl_status = Command::new("playerctl")
+        .args(["-a", "-f", "{{playerName}}\t{{status}}", "status"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).to_string());
+
+    let systemd_inhibitors = Command::new("systemd-inhibit")
+        .args(["--list", "--no-legend", "--no-pager"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| parse_systemd_inhibit_list(&String::from_utf8_lossy(&o.stdout)))
+        .unwrap_or_default();
+
+    let gnome_inhibitor_apps = collect_gnome_inhibitor_apps();
+
+    let snap = Arc::new(SystemGuardSnapshot {
+        pactl_sink_inputs,
+        pactl_source_outputs,
+        playerctl_status,
+        systemd_inhibitors,
+        gnome_inhibitor_apps,
+    });
+    if let Ok(mut guard) = SNAPSHOT_CACHE.lock() {
+        *guard = Some((Instant::now(), Arc::clone(&snap)));
+    }
+    snap
 }
 
 fn has_active_alsa_or_pulse_audio(
+    snap: &SystemGuardSnapshot,
     app_name: &str,
     pids: &HashSet<u32>,
     allow_name_fallback: bool,
@@ -236,21 +474,13 @@ fn has_active_alsa_or_pulse_audio(
         }
     }
 
-    // 2. Check PipeWire / PulseAudio sink-inputs & source-outputs per stream block by PID
+    // 2. Check cached PipeWire / PulseAudio sink-inputs & source-outputs per stream block by PID
     let mut any_pactl_ok = false;
-    for kind in ["sink-inputs", "source-outputs"] {
-        if let Ok(out) = Command::new("pactl").args(["list", kind]).output() {
-            if out.status.success() {
-                any_pactl_ok = true;
-                let text = String::from_utf8_lossy(&out.stdout);
-                if pactl_output_has_active_stream_for_pids(
-                    &text,
-                    pids,
-                    app_name,
-                    allow_name_fallback,
-                ) {
-                    return AudioGuardState::Active;
-                }
+    for maybe_text in [&snap.pactl_sink_inputs, &snap.pactl_source_outputs] {
+        if let Some(text) = maybe_text {
+            any_pactl_ok = true;
+            if pactl_output_has_active_stream_for_pids(text, pids, app_name, allow_name_fallback) {
+                return AudioGuardState::Active;
             }
         }
     }
@@ -262,21 +492,9 @@ fn has_active_alsa_or_pulse_audio(
     }
 }
 
-fn has_systemd_inhibitor(app_name: &str) -> bool {
-    let lower = app_name.to_lowercase();
-    if let Ok(out) = Command::new("systemd-inhibit").arg("--list").output() {
-        if out.status.success() {
-            let text = String::from_utf8_lossy(&out.stdout).to_lowercase();
-            if text.contains(&lower) {
-                return true;
-            }
-        }
-    }
-    false
-}
-
 /// Checks if `app_name` has any active safety guard (hosts current terminal, active audio/mic stream,
-/// open webcam `/dev/video*`, or active systemd sleep/idle inhibitor), caching results for 30s.
+/// open webcam `/dev/video*`, active MPRIS playback, or per-app systemd/GNOME inhibitor),
+/// reusing a shared 15s system snapshot and caching per-app results for 30s.
 pub fn check_freeze_guards(app_name: &str, cgroup_dirs: &[PathBuf]) -> Option<&'static str> {
     if let Ok(guard) = GUARD_CACHE.lock() {
         if let Some(map) = &*guard {
@@ -291,23 +509,31 @@ pub fn check_freeze_guards(app_name: &str, cgroup_dirs: &[PathBuf]) -> Option<&'
     let result = if is_terminal_ancestor_app(app_name) {
         Some("hosts current terminal session")
     } else {
+        let snap = get_system_guard_snapshot();
         let pids = collect_pids(cgroup_dirs);
         let fallback = allow_audio_name_fallback(&pids, cgroup_dirs);
         if has_open_webcam(&pids) {
             Some("active camera (/dev/video*) in use")
-        } else if has_active_mpris_playback(app_name) {
+        } else if snap
+            .playerctl_status
+            .as_deref()
+            .is_some_and(|out| parse_playerctl_playing_for_app(out, app_name))
+        {
             Some("active MPRIS media playback")
         } else {
-            match has_active_alsa_or_pulse_audio(app_name, &pids, fallback) {
+            match has_active_alsa_or_pulse_audio(&snap, app_name, &pids, fallback) {
                 AudioGuardState::Active => Some("active audio playback/recording stream"),
                 AudioGuardState::Unknown => {
                     Some("audio guard unavailable (pactl failed — failing closed)")
                 }
                 AudioGuardState::Inactive => {
-                    if has_systemd_inhibitor(app_name) {
+                    if matches_systemd_inhibitor(&snap.systemd_inhibitors, app_name, &pids) {
                         Some("holds active systemd inhibitor lock")
-                    } else if has_desktop_idle_inhibitor() {
-                        Some("holds desktop session idle inhibitor")
+                    } else if snap
+                        .gnome_inhibitor_apps
+                        .contains(&app_name.trim().to_lowercase())
+                    {
+                        Some("holds GNOME session idle/suspend inhibitor")
                     } else {
                         None
                     }
@@ -318,6 +544,9 @@ pub fn check_freeze_guards(app_name: &str, cgroup_dirs: &[PathBuf]) -> Option<&'
 
     if let Ok(mut guard) = GUARD_CACHE.lock() {
         let map = guard.get_or_insert_with(HashMap::new);
+        if map.len() > 64 {
+            map.retain(|_, (ts, _)| ts.elapsed() < GUARD_CACHE_TTL);
+        }
         map.insert(app_name.to_string(), (Instant::now(), result));
     }
 
@@ -411,5 +640,59 @@ Sink Input #77
         assert!(parse_playerctl_playing_for_app(output, "Zen Browser"));
         assert!(parse_playerctl_playing_for_app(output, "Firefox"));
         assert!(!parse_playerctl_playing_for_app(output, "Discord"));
+    }
+
+    #[test]
+    fn systemd_inhibit_parser_avoids_substring_false_positives() {
+        let sample = "\
+ModemManager    0    root            1140  ModemManager    sleep  ModemManager needs to reset devices  delay
+NetworkManager  0    root            1561  NetworkManager  sleep  NetworkManager needs to turn off     delay
+GNOME Shell     1000 user            13251 gnome-shell     sleep  GNOME needs to lock the screen       delay
+Firefox         1000 user            4242  firefox         idle   Playing video                        block
+";
+        let entries = parse_systemd_inhibit_list(sample);
+        assert_eq!(entries.len(), 4);
+        assert_eq!(entries[2].who, "GNOME Shell");
+        assert_eq!(entries[2].pid, 13251);
+
+        let empty_pids = HashSet::new();
+        // Short app names must NOT false-match NetworkManager / ModemManager / reasons
+        assert!(!matches_systemd_inhibitor(&entries, "net", &empty_pids));
+        assert!(!matches_systemd_inhibitor(&entries, "mode", &empty_pids));
+        assert!(!matches_systemd_inhibitor(&entries, "Obsidian", &empty_pids));
+        // Real matching by name or exact PID works
+        assert!(matches_systemd_inhibitor(&entries, "Firefox", &empty_pids));
+        assert!(matches_systemd_inhibitor(&entries, "GNOME Shell", &empty_pids));
+        let mut pid_set = HashSet::new();
+        pid_set.insert(4242);
+        assert!(matches_systemd_inhibitor(&entries, "CustomBrowser", &pid_set));
+    }
+
+    #[test]
+    fn gnome_inhibitor_parsers_handle_paths_flags_and_app_ids() {
+        let paths = parse_gnome_inhibitor_paths(
+            "([objectpath '/org/gnome/SessionManager/Inhibitor58', '/org/gnome/SessionManager/Inhibitor222'],)",
+        );
+        assert_eq!(
+            paths,
+            vec![
+                "/org/gnome/SessionManager/Inhibitor58",
+                "/org/gnome/SessionManager/Inhibitor222",
+            ]
+        );
+        assert_eq!(
+            parse_gnome_gvariant_string("('net.waterfox.waterfox',)\n").as_deref(),
+            Some("net.waterfox.waterfox")
+        );
+        assert_eq!(parse_gnome_gvariant_u32("(uint32 8,)\n"), Some(8));
+        assert_eq!(parse_gnome_gvariant_u32("(uint32 4,)"), Some(4));
+        assert_eq!(
+            normalize_inhibitor_app_id("net.waterfox.waterfox").as_deref(),
+            Some("Waterfox")
+        );
+        assert_eq!(
+            normalize_inhibitor_app_id("/home/user/Downloads/Antigravity/antigravity").as_deref(),
+            Some("Antigravity")
+        );
     }
 }

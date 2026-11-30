@@ -270,6 +270,69 @@ pub fn print_charge_limit_helper_for(target_pct: u8) {
     }
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct BatteryWearProjection {
+    pub span_days: f64,
+    pub pct_per_month: f64,
+    pub current_health_pct: f64,
+    pub est_months_to_80_pct: Option<f64>,
+}
+
+/// Estimates monthly battery health degradation via linear regression over daily health samples
+/// (requires >= 3 daily samples spanning >= 3 days).
+pub fn compute_battery_wear_projection(
+    points: &[BatteryHealthPoint],
+) -> Option<BatteryWearProjection> {
+    if points.len() < 3 {
+        return None;
+    }
+    let first_ts = points.first()?.day_ts;
+    let last = points.last()?;
+    let span_days = (last.day_ts - first_ts) as f64 / 86_400.0;
+    if span_days < 3.0 {
+        return None;
+    }
+
+    let n = points.len() as f64;
+    let xs: Vec<f64> = points
+        .iter()
+        .map(|p| (p.day_ts - first_ts) as f64 / 86_400.0)
+        .collect();
+    let ys: Vec<f64> = points.iter().map(|p| p.health_pct).collect();
+    let mean_x = xs.iter().sum::<f64>() / n;
+    let mean_y = ys.iter().sum::<f64>() / n;
+
+    let mut var_x = 0.0;
+    let mut cov_xy = 0.0;
+    for (x, y) in xs.iter().zip(ys.iter()) {
+        let dx = x - mean_x;
+        var_x += dx * dx;
+        cov_xy += dx * (y - mean_y);
+    }
+    if var_x < 1e-6 {
+        return None;
+    }
+    let pct_per_day = cov_xy / var_x;
+    let raw_month = (pct_per_day * 30.0).clamp(-20.0, 20.0);
+    let pct_per_month = if raw_month.abs() < 0.005 {
+        0.0
+    } else {
+        raw_month
+    };
+    let est_months_to_80_pct = if pct_per_month < -0.05 && last.health_pct > 80.0 {
+        Some(((last.health_pct - 80.0) / (-pct_per_month)).min(240.0))
+    } else {
+        None
+    };
+
+    Some(BatteryWearProjection {
+        span_days,
+        pct_per_month,
+        current_health_pct: last.health_pct,
+        est_months_to_80_pct,
+    })
+}
+
 pub fn run_charge_limit(set_pct: Option<u8>) -> Result<()> {
     let Some(pct) = set_pct else {
         print_charge_limit_helper_for(80);
@@ -294,6 +357,15 @@ pub fn run_charge_limit(set_pct: Option<u8>) -> Result<()> {
                     println!("✅ Set {name} charge_control_end_threshold to {pct}%");
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                    // Fallback: try unprivileged vendor helper `asusctl -c <pct>` when available
+                    let asusctl_ok = std::process::Command::new("asusctl")
+                        .args(["-c", &pct.to_string()])
+                        .output()
+                        .is_ok_and(|o| o.status.success());
+                    if asusctl_ok {
+                        println!("✅ Set {name} charge limit to {pct}% via `asusctl`");
+                        continue;
+                    }
                     print_charge_limit_helper_for(pct);
                     anyhow::bail!(
                         "Permission denied writing {} (run with sudo or install the udev rule printed above).",
@@ -329,6 +401,8 @@ pub fn print_report(
             .unwrap_or(std::cmp::Ordering::Equal)
     });
     let health: Vec<BatteryHealthPoint> = db.get_health_history(days_i);
+    let health_90d: Vec<BatteryHealthPoint> = db.get_health_history(90);
+    let wear_projection = compute_battery_wear_projection(&health_90d);
     let health_delta = match (health.first(), health.last()) {
         (Some(first), Some(last)) => last.health_pct - first.health_pct,
         _ => 0.0,
@@ -343,6 +417,7 @@ pub fn print_report(
             "health_trend": {
                 "samples": health,
                 "delta_pct": health_delta,
+                "wear_projection": wear_projection,
             },
             "top_apps": apps.into_iter().take(top).map(|a| serde_json::json!({
                 "app_name": a.app_name,
@@ -387,6 +462,17 @@ pub fn print_report(
         "- **Battery Health:** {:.1}% ({:.1} / {:.1} Wh design, {} cycles, {days_i}d trend: {:+.2}%)",
         bat.health_pct, bat.energy_full_wh, bat.energy_design_wh, bat.cycle_count, health_delta
     )?;
+    if let Some(ref wp) = wear_projection {
+        let eta = wp
+            .est_months_to_80_pct
+            .map(|m| format!(" · ~{m:.0} months to 80%"))
+            .unwrap_or_else(|| " · stable".to_string());
+        writeln!(
+            out,
+            "- **Wear Projection ({:.0}d history):** {:+.2}%/month{eta}",
+            wp.span_days, wp.pct_per_month
+        )?;
+    }
     writeln!(
         out,
         "- **Screen-On Time (on battery):** {}h {:02}m ({:.1}% drained)",
@@ -830,5 +916,40 @@ mod tests {
         assert!(bash.contains("complete -F") && bash.contains("record-trace"));
         assert!(zsh.contains("#compdef") && zsh.contains("charge-limit"));
         assert!(fish.contains("complete -c battery") && fish.contains("record-trace"));
+    }
+
+    #[test]
+    fn wear_projection_estimates_monthly_degradation_and_eta() {
+        let day = 86_400;
+        let pts = vec![
+            BatteryHealthPoint {
+                day_ts: 100 * day,
+                energy_full_wh: 55.0,
+                energy_design_wh: 60.0,
+                health_pct: 92.0,
+                cycle_count: 100,
+            },
+            BatteryHealthPoint {
+                day_ts: 115 * day,
+                energy_full_wh: 54.7,
+                energy_design_wh: 60.0,
+                health_pct: 91.5,
+                cycle_count: 110,
+            },
+            BatteryHealthPoint {
+                day_ts: 130 * day,
+                energy_full_wh: 54.4,
+                energy_design_wh: 60.0,
+                health_pct: 91.0,
+                cycle_count: 120,
+            },
+        ];
+        let wp = compute_battery_wear_projection(&pts).unwrap();
+        assert!((wp.span_days - 30.0).abs() < 1e-6);
+        assert!((wp.pct_per_month - (-1.0)).abs() < 0.05);
+        assert!((wp.est_months_to_80_pct.unwrap() - 11.0).abs() < 0.2);
+
+        // Fewer than 3 samples returns None
+        assert!(compute_battery_wear_projection(&pts[..2]).is_none());
     }
 }

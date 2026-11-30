@@ -140,7 +140,7 @@ enum Commands {
 
     /// Configure Automatic "Smart Battery Saver" Rules & App Whitelist
     Autopilot {
-        /// Action: "status" (default), "on", "off", "whitelist", "unwhitelist", or "config"
+        /// Action: "status" (default), "explain", "on", "off", "whitelist", "unwhitelist", or "config"
         #[arg(default_value = "status")]
         mode: String,
         /// App name for whitelist/unwhitelist actions
@@ -488,6 +488,66 @@ pub fn run() -> Result<()> {
                         println!("`{app_name}` was not in the Smart Saver whitelist.");
                     }
                 }
+                "explain" => {
+                    let cfg = load_autopilot_config();
+                    let (bat, deltas) = if let Some(cached) = statusbar::read_cached_status(15) {
+                        cached
+                    } else {
+                        let bat = read_battery_snapshot()?;
+                        let mut tracker = AppEnergyTracker::new();
+                        thread::sleep(Duration::from_millis(250));
+                        let (d, _) = tracker.sample_delta(
+                            bat.power_w,
+                            bat.energy_full_wh,
+                            bat.status.is_discharging(),
+                        );
+                        (bat, d)
+                    };
+                    let focus = detect_focused_apps();
+                    let explained = crate::autopilot::explain_all_apps(&cfg, &deltas);
+                    println!("🔍 RustyBattery — Smart Saver Auto-Freeze Explainability");
+                    println!("──────────────────────────────────────────────────────────────────────────────");
+                    println!(
+                        "Smart Saver: {} · Auto-Freeze: {} · Threshold: {:.2}W / 3.5% CPU · Timeout: {}m",
+                        if cfg.enabled { "ON" } else { "OFF" },
+                        if cfg.auto_freeze_enabled { "ON" } else { "OFF" },
+                        cfg.idle_power_threshold_w,
+                        cfg.idle_freeze_mins
+                    );
+                    println!(
+                        "Power State: {} ({:.1}%) · Window Focus: {}",
+                        bat.status.as_str(),
+                        bat.capacity_pct,
+                        match &focus {
+                            Focus::Known(s) if !s.is_empty() => {
+                                let mut v: Vec<&str> = s.iter().map(String::as_str).collect();
+                                v.sort();
+                                v.join(", ")
+                            }
+                            Focus::Known(_) => "(none)".to_string(),
+                            Focus::Unknown => "UNKNOWN (fail-closed: auto-freeze paused)".to_string(),
+                        }
+                    );
+                    println!();
+                    println!(
+                        "  {:<22} {:<13} {:>7} {:>6}  Decision / Blocker",
+                        "Application", "Category", "Live W", "CPU %"
+                    );
+                    println!("  ────────────────────────────────────────────────────────────────────────────");
+                    for row in explained.into_iter().filter(|r| {
+                        r.is_frozen
+                            || r.live_power_w >= 0.05
+                            || r.live_cpu_pct >= 0.1
+                            || !matches!(r.category.as_str(), "System" | "Background" | "Desktop UI")
+                    }) {
+                        let name: String = row.app_name.chars().take(22).collect();
+                        let cat: String = row.category.chars().take(13).collect();
+                        println!(
+                            "  {:<22} {:<13} {:>6.2}W {:>5.1}%  {}",
+                            name, cat, row.live_power_w, row.live_cpu_pct, row.status
+                        );
+                    }
+                }
                 "config" => {
                     let path = config_file_path();
                     if init {
@@ -574,6 +634,7 @@ pub fn run() -> Result<()> {
                     }
                     println!();
                     println!("Commands:");
+                    println!("  battery autopilot explain");
                     println!("  battery autopilot on|off");
                     println!("  battery autopilot whitelist <app> | unwhitelist <app>");
                     println!("  battery autopilot config");
@@ -1356,6 +1417,17 @@ fn run_doctor() -> Result<()> {
     }
 
     let db = Database::open(&default_db_path())?;
+    let health_90d = db.get_health_history(90);
+    if let Some(wp) = report::compute_battery_wear_projection(&health_90d) {
+        let eta = wp
+            .est_months_to_80_pct
+            .map(|m| format!(" (~{m:.0} months to 80%)"))
+            .unwrap_or_else(|| " (stable)".to_string());
+        println!(
+            "✔ Wear Projection:      {:+.2}%/month over {:.0}d{eta}",
+            wp.pct_per_month, wp.span_days
+        );
+    }
     let st = db.stats();
     println!(
         "✔ SQLite Database:      {} ({:.1} KB, schema v{}, {} samples, {} app buckets, daemon active={})",

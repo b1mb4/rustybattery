@@ -745,8 +745,29 @@ pub fn normalize_cgroup_unit_with_rules(
         || lower.contains("rtkit")
         || lower.contains("gnome-keyring")
         || lower.contains("kwalletd")
+        || lower.contains("gcr-ssh-agent")
+        || lower.contains("freedesktop.secrets")
+        || lower == "secrets"
+        || lower.contains("onlineaccounts")
+        || lower.contains("goa-daemon")
+        || lower.contains("goa-identity")
+        || lower.contains("gnome.identity")
+        || lower == "identity"
     {
         return Some(("Security, Auth & Keyring".to_string(), "System".to_string()));
+    }
+    if lower.contains("dconf")
+        || lower.contains("screensaver")
+        || lower.contains("shell.notifications")
+        || lower.contains("freedesktop.notifications")
+        || lower.contains("atspi")
+        || lower.contains("at-spi")
+        || lower.contains("permission-store")
+    {
+        return Some((
+            "GNOME Settings & Session".to_string(),
+            "Desktop UI".to_string(),
+        ));
     }
 
     let mut base = stripped;
@@ -2258,5 +2279,30 @@ drm-engine-compute:\t1039798530 ns
         let (name, cat) = normalize_cgroup_unit("rustybattery.service", "app").unwrap();
         assert_eq!(name, "RustyBattery");
         assert_eq!(cat, "Background");
+    }
+
+    #[test]
+    fn gnome_dbus_session_helpers_classify_as_system_or_desktop_ui() {
+        let system_units = [
+            "gcr-ssh-agent.service",
+            "dbus-:1.2-org.freedesktop.secrets@0.service",
+            "dbus-:1.2-org.gnome.Identity@0.service",
+            "dbus-:1.2-org.gnome.OnlineAccounts@0.service",
+        ];
+        for unit in system_units {
+            let (_, cat) = normalize_cgroup_unit_with_rules(unit, "app", &[]).unwrap();
+            assert_eq!(cat, "System", "expected System for {unit}");
+        }
+
+        let desktop_units = [
+            "dconf.service",
+            "dbus-:1.19-org.a11y.atspi.Registry@0.service",
+            "dbus-:1.2-org.gnome.ScreenSaver@0.service",
+            "dbus-:1.2-org.gnome.Shell.Notifications@0.service",
+        ];
+        for unit in desktop_units {
+            let (_, cat) = normalize_cgroup_unit_with_rules(unit, "app", &[]).unwrap();
+            assert_eq!(cat, "Desktop UI", "expected Desktop UI for {unit}");
+        }
     }
 }

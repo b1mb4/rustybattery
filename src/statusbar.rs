@@ -319,6 +319,25 @@ pub struct NotificationMonitor {
     last_budget_alerts: std::collections::HashMap<String, i64>,
     last_budget_check: Option<Instant>,
     budgets_hydrated: bool,
+    bg_spike_since: std::collections::HashMap<String, Instant>,
+    last_anomaly_alerts: std::collections::HashMap<String, Instant>,
+}
+
+/// Returns `true` when an unfocused background app's live draw exceeds normal baseline bounds.
+pub fn is_runaway_background_spike(
+    live_power_w: f64,
+    live_cpu_pct: f64,
+    live_gpu_pct: f64,
+    hist_avg_w: Option<f64>,
+) -> bool {
+    let high_load = live_cpu_pct >= 25.0 || live_gpu_pct >= 40.0;
+    if !high_load || live_power_w < 3.0 {
+        return false;
+    }
+    match hist_avg_w {
+        Some(avg) if avg > 0.1 => live_power_w >= (avg * 2.5).max(3.0),
+        _ => live_power_w >= 4.0,
+    }
 }
 
 impl NotificationMonitor {
@@ -332,7 +351,81 @@ impl NotificationMonitor {
             last_budget_alerts: std::collections::HashMap::new(),
             last_budget_check: None,
             budgets_hydrated: false,
+            bg_spike_since: std::collections::HashMap::new(),
+            last_anomaly_alerts: std::collections::HashMap::new(),
         }
+    }
+
+    /// Detects unfocused background apps sustaining abnormally high drain for >= 2 minutes on battery
+    /// compared against their 7-day active baseline and sends a cooldown-limited alert.
+    pub fn evaluate_anomalies(
+        &mut self,
+        db: &Database,
+        bat: &BatterySnapshot,
+        deltas: &[AppDeltaUsage],
+    ) {
+        if !bat.status.is_discharging() {
+            self.bg_spike_since.clear();
+            return;
+        }
+        let cfg = load_autopilot_config();
+        if !cfg.notifications_enabled {
+            self.bg_spike_since.clear();
+            return;
+        }
+
+        let now = Instant::now();
+        let since_7d = chrono::Utc::now().timestamp() - 7 * 86_400;
+        let mut active_spikers = std::collections::HashSet::new();
+
+        for d in deltas {
+            if d.is_focused
+                || d.is_frozen
+                || d.category == "System"
+                || is_app_whitelisted(&cfg, &d.app_name)
+            {
+                continue;
+            }
+            if d.live_power_w >= 3.0 && (d.live_cpu_pct >= 25.0 || d.live_gpu_pct >= 40.0) {
+                active_spikers.insert(d.app_name.clone());
+                let started = *self
+                    .bg_spike_since
+                    .entry(d.app_name.clone())
+                    .or_insert(now);
+                if started.elapsed() >= Duration::from_secs(120) {
+                    let cooled = self
+                        .last_anomaly_alerts
+                        .get(&d.app_name)
+                        .is_none_or(|t| t.elapsed() >= Duration::from_secs(3600));
+                    if cooled {
+                        let hist_avg = db.get_app_avg_active_power_w(&d.app_name, since_7d);
+                        if is_runaway_background_spike(
+                            d.live_power_w,
+                            d.live_cpu_pct,
+                            d.live_gpu_pct,
+                            hist_avg,
+                        ) {
+                            self.last_anomaly_alerts.insert(d.app_name.clone(), now);
+                            let baseline_note = hist_avg
+                                .map(|a| format!(" (normal ~{a:.1}W)"))
+                                .unwrap_or_default();
+                            let _ = send_desktop_notification(
+                                &format!("🔥 Background Drain Spike: {}", d.app_name),
+                                &format!(
+                                    "{} has drawn {:.1}W unfocused for 2m+{baseline_note} (CPU {:.0}%, GPU {:.0}%).\nRun `battery` to inspect or freeze it.",
+                                    d.app_name, d.live_power_w, d.live_cpu_pct, d.live_gpu_pct
+                                ),
+                                "normal",
+                                "battery-caution",
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        self.bg_spike_since
+            .retain(|name, _| active_spikers.contains(name));
     }
 
     pub fn evaluate_budgets(&mut self, db: &Database, bat: &BatterySnapshot) {
@@ -480,5 +573,24 @@ impl NotificationMonitor {
         } else {
             self.consecutive_high_drain_ticks = 0;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn runaway_background_spike_respects_load_and_historical_baseline() {
+        // Low load or low power never triggers
+        assert!(!is_runaway_background_spike(2.5, 40.0, 0.0, Some(0.5)));
+        assert!(!is_runaway_background_spike(5.0, 10.0, 5.0, Some(0.5)));
+        // 3.5W vs normal 0.8W (4.4x baseline) with 35% CPU triggers
+        assert!(is_runaway_background_spike(3.5, 35.0, 0.0, Some(0.8)));
+        // 3.5W vs normal 2.5W (1.4x baseline) does NOT trigger
+        assert!(!is_runaway_background_spike(3.5, 35.0, 0.0, Some(2.5)));
+        // High GPU spike with no history requires >= 4.0W
+        assert!(!is_runaway_background_spike(3.5, 5.0, 50.0, None));
+        assert!(is_runaway_background_spike(4.5, 5.0, 50.0, None));
     }
 }

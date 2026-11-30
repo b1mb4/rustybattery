@@ -210,6 +210,7 @@ pub struct AppUi {
     pub live_deltas: Vec<AppDeltaUsage>,
     pub selected_app_buckets: Vec<(i64, f64, f64)>,
     pub selected_app_procs: Vec<ChildProcessInfo>,
+    pub selected_app_freeze_status: Option<String>,
     pub window: TimeWindow,
     pub sort_by: SortColumn,
     pub filter: CategoryFilter,
@@ -264,6 +265,7 @@ impl AppUi {
             live_deltas: Vec::new(),
             selected_app_buckets: Vec::new(),
             selected_app_procs: Vec::new(),
+            selected_app_freeze_status: None,
             window: TimeWindow::SinceCharge,
             sort_by: SortColumn::BatteryPct,
             filter: CategoryFilter::All,
@@ -422,6 +424,7 @@ impl AppUi {
             self.table_state.select(None);
             self.selected_app_buckets.clear();
             self.selected_app_procs.clear();
+            self.selected_app_freeze_status = None;
         } else {
             let idx = self
                 .table_state
@@ -443,11 +446,15 @@ impl AppUi {
                 } else {
                     Vec::new()
                 };
+                self.selected_app_freeze_status = Some(
+                    crate::autopilot::explain_app_summary_row(&self.autopilot_config, app),
+                );
                 return;
             }
         }
         self.selected_app_buckets.clear();
         self.selected_app_procs.clear();
+        self.selected_app_freeze_status = None;
     }
 
     pub fn move_selection(&mut self, delta: isize) {
@@ -2312,6 +2319,18 @@ fn draw_app_inspector(f: &mut Frame, app: &AppUi, area: Rect, is_modal: bool) {
             Span::styled(
                 sel.unit_hint.chars().take(28).collect::<String>(),
                 Style::default().fg(Color::DarkGray),
+            ),
+        ])),
+        ListItem::new(Line::from(vec![
+            Span::styled(" Smart Saver:    ", Style::default().fg(Color::Gray)),
+            Span::styled(
+                app.selected_app_freeze_status
+                    .as_deref()
+                    .unwrap_or("—")
+                    .chars()
+                    .take(36)
+                    .collect::<String>(),
+                Style::default().fg(Color::Yellow),
             ),
         ])),
         ListItem::new(Line::from(vec![
