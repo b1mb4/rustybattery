@@ -52,6 +52,7 @@ fn fake_bat_snapshot(capacity_pct: f64, ac_online: bool, status: BatteryStatus) 
         boot_id: "boot-test".to_string(),
         suspended_total_secs: 0.0,
         charge_limit_pct: Some(80),
+        hardware: Default::default(),
     }
 }
 
@@ -68,6 +69,8 @@ fn fake_app_delta(app_name: &str, category: &str, live_power_w: f64) -> AppDelta
         focused_secs: 0.0,
         live_power_w,
         live_cpu_pct: 10.0,
+        live_gpu_pct: 0.0,
+        io_mb_per_s: 0.0,
         memory_mb: 256.0,
         pids_count: 2,
         is_frozen: false,

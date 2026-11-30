@@ -1,4 +1,4 @@
-use crate::apps::{AppDeltaUsage, AppEnergyTracker};
+use crate::apps::{AppDeltaUsage, AppEnergyTracker, ChildProcessInfo};
 use crate::autopilot::{
     config_file_path, get_autopilot_log, is_app_whitelisted, is_autopilot_enabled,
     last_config_error, load_autopilot_config, save_autopilot_config, set_autopilot_enabled,
@@ -209,6 +209,7 @@ pub struct AppUi {
     pub apps: Vec<AppSummaryRow>,
     pub live_deltas: Vec<AppDeltaUsage>,
     pub selected_app_buckets: Vec<(i64, f64, f64)>,
+    pub selected_app_procs: Vec<ChildProcessInfo>,
     pub window: TimeWindow,
     pub sort_by: SortColumn,
     pub filter: CategoryFilter,
@@ -262,6 +263,7 @@ impl AppUi {
             apps: Vec::new(),
             live_deltas: Vec::new(),
             selected_app_buckets: Vec::new(),
+            selected_app_procs: Vec::new(),
             window: TimeWindow::SinceCharge,
             sort_by: SortColumn::BatteryPct,
             filter: CategoryFilter::All,
@@ -419,6 +421,7 @@ impl AppUi {
         if self.apps.is_empty() {
             self.table_state.select(None);
             self.selected_app_buckets.clear();
+            self.selected_app_procs.clear();
         } else {
             let idx = self
                 .table_state
@@ -435,10 +438,16 @@ impl AppUi {
             if let Some(app) = self.apps.get(idx) {
                 self.selected_app_buckets =
                     self.db.get_app_buckets(&app.app_name, self.since_ts);
+                self.selected_app_procs = if app.pids_count > 0 {
+                    crate::apps::read_app_child_processes(&app.app_name, 5)
+                } else {
+                    Vec::new()
+                };
                 return;
             }
         }
         self.selected_app_buckets.clear();
+        self.selected_app_procs.clear();
     }
 
     pub fn move_selection(&mut self, delta: isize) {
@@ -1315,6 +1324,36 @@ fn draw_battery_header(f: &mut Frame, app: &AppUi, area: Rect) {
     };
 
     if is_wide_header {
+        let mut sensor_parts = Vec::new();
+        if let Some(w) = b.hardware.hwmon_power_w {
+            let lbl = b
+                .hardware
+                .hwmon_power_source
+                .as_deref()
+                .and_then(|s| s.split(':').next_back())
+                .unwrap_or("SoC");
+            sensor_parts.push(format!("{lbl} {w:.1}W"));
+        }
+        if let Some(gpu) = b.hardware.gpu_busy_pct {
+            sensor_parts.push(format!("GPU {gpu}%"));
+        }
+        if let Some(t) = b.hardware.cpu_temp_c {
+            sensor_parts.push(format!("CPU {t:.0}°C"));
+        }
+        if let Some(rpm) = b.hardware.fan_rpm {
+            sensor_parts.push(format!("Fan {rpm}"));
+        }
+        let hw_label = if sensor_parts.is_empty() {
+            "   Hardware:   "
+        } else {
+            "   Sensors:    "
+        };
+        let hw_text = if sensor_parts.is_empty() {
+            format!("{} {} ({})", b.manufacturer, b.model_name, b.technology)
+        } else {
+            sensor_parts.join(" · ")
+        };
+
         let center_lines = vec![
             Line::from(vec![
                 Span::styled("   Live Power: ", Style::default().fg(Color::Gray)),
@@ -1344,11 +1383,8 @@ fn draw_battery_header(f: &mut Frame, app: &AppUi, area: Rect) {
                 ),
             ]),
             Line::from(vec![
-                Span::styled("   Hardware:   ", Style::default().fg(Color::Gray)),
-                Span::styled(
-                    format!("{} {} ({})", b.manufacturer, b.model_name, b.technology),
-                    Style::default().fg(Color::Gray),
-                ),
+                Span::styled(hw_label, Style::default().fg(Color::Gray)),
+                Span::styled(hw_text, Style::default().fg(Color::LightCyan)),
             ]),
         ];
         f.render_widget(Paragraph::new(center_lines), cols[1]);
@@ -2151,13 +2187,22 @@ fn draw_app_inspector(f: &mut Frame, app: &AppUi, area: Rect, is_modal: bool) {
 
     let (icon, cat_color) = category_icon_and_color(&sel.category);
 
-    let sections = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Min(10),
-            Constraint::Length(4),
-        ])
-        .split(inner);
+    let show_procs = !app.selected_app_procs.is_empty() && inner.height >= 18;
+    let sections = if show_procs {
+        Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Min(11),
+                Constraint::Length(5),
+                Constraint::Length(4),
+            ])
+            .split(inner)
+    } else {
+        Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Min(10), Constraint::Length(4)])
+            .split(inner)
+    };
 
     let mwh = sel.energy_wh * 1000.0;
     let bar = make_usage_bar(sel.share_of_drain_pct, 16);
@@ -2231,9 +2276,16 @@ fn draw_app_inspector(f: &mut Frame, app: &AppUi, area: Rect, is_modal: bool) {
             ),
         ])),
         ListItem::new(Line::from(vec![
-            Span::styled(" Live CPU Load:  ", Style::default().fg(Color::Gray)),
+            Span::styled(" Live Load:      ", Style::default().fg(Color::Gray)),
             Span::styled(
-                format!("{:.1}%", sel.live_cpu_pct),
+                if sel.live_gpu_pct >= 0.1 || sel.io_mb_per_s >= 0.05 {
+                    format!(
+                        "CPU {:.1}% · GPU {:.1}% · I/O {:.1} MB/s",
+                        sel.live_cpu_pct, sel.live_gpu_pct, sel.io_mb_per_s
+                    )
+                } else {
+                    format!("CPU {:.1}%", sel.live_cpu_pct)
+                },
                 Style::default().fg(Color::White),
             ),
         ])),
@@ -2289,6 +2341,41 @@ fn draw_app_inspector(f: &mut Frame, app: &AppUi, area: Rect, is_modal: bool) {
 
     f.render_widget(List::new(items), sections[0]);
 
+    if show_procs {
+        let proc_items: Vec<ListItem> = app
+            .selected_app_procs
+            .iter()
+            .take(4)
+            .map(|p| {
+                let name_short: String = p.name.chars().take(16).collect();
+                ListItem::new(Line::from(vec![
+                    Span::styled(
+                        format!(" {:<16} ", name_short),
+                        Style::default().fg(Color::White),
+                    ),
+                    Span::styled(
+                        format!("{:>7} ", format_duration_short(p.cpu_secs)),
+                        Style::default().fg(Color::LightCyan),
+                    ),
+                    Span::styled(
+                        format!("{:>5.0} MB", p.memory_mb),
+                        Style::default().fg(Color::Gray),
+                    ),
+                ]))
+            })
+            .collect();
+        let proc_list = List::new(proc_items).block(
+            Block::default()
+                .borders(Borders::TOP)
+                .border_style(Style::default().fg(Color::DarkGray))
+                .title(Span::styled(
+                    " Top Processes (cgroup) ",
+                    Style::default().fg(Color::DarkGray),
+                )),
+        );
+        f.render_widget(proc_list, sections[1]);
+    }
+
     // Mini Sparkline of this app's recent energy buckets
     let spark_data: Vec<u64> = if app.selected_app_buckets.is_empty() {
         vec![(sel.battery_pct * 100.0).round() as u64; 8]
@@ -2312,7 +2399,8 @@ fn draw_app_inspector(f: &mut Frame, app: &AppUi, area: Rect, is_modal: bool) {
         .data(&spark_data)
         .style(Style::default().fg(Color::Cyan));
 
-    f.render_widget(spark, sections[1]);
+    let spark_area = if show_procs { sections[2] } else { sections[1] };
+    f.render_widget(spark, spark_area);
 }
 
 fn draw_footer(f: &mut Frame, app: &AppUi, area: Rect, total_size: Rect) {

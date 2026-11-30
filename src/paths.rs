@@ -48,6 +48,14 @@ impl Paths {
     pub fn wakeup(&self) -> PathBuf {
         self.sysfs.join("class/wakeup")
     }
+
+    pub fn hwmon(&self) -> PathBuf {
+        self.sysfs.join("class/hwmon")
+    }
+
+    pub fn drm(&self) -> PathBuf {
+        self.sysfs.join("class/drm")
+    }
 }
 
 /// Restricts a file containing per-app telemetry or config to owner-only read/write (`0600`).

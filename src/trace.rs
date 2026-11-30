@@ -18,6 +18,8 @@ pub struct TraceFrame {
     pub discharging: bool,
     pub display_w: f64,
     pub rapl_uj: Option<u64>,
+    #[serde(default)]
+    pub hwmon_power_w: Option<f64>,
     pub counters: HashMap<String, RawAppCounter>,
 }
 
@@ -44,6 +46,7 @@ fn capture_frame() -> Result<TraceFrame> {
         discharging: bat.status.is_discharging(),
         display_w: crate::battery::estimate_display_power_w(),
         rapl_uj: crate::battery::read_rapl_package_energy_uj(),
+        hwmon_power_w: bat.hardware.hwmon_power_w,
         counters: read_all_app_counters(),
     })
 }
@@ -137,6 +140,7 @@ pub fn replay_trace_str(
                 is_discharging: frame.discharging,
                 raw_display_w: frame.display_w,
                 rapl_power_w,
+                hwmon_power_w: frame.hwmon_power_w,
                 cpu_w_per_core,
                 baseline_max_w,
                 rapl_idle_floor_w,

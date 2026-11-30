@@ -115,6 +115,10 @@ pub struct AppSummaryRow {
     pub live_power_w: f64,
     /// Current live CPU load (%)
     pub live_cpu_pct: f64,
+    /// Current live GPU engine load (%)
+    pub live_gpu_pct: f64,
+    /// Current live block I/O throughput (MB/s)
+    pub io_mb_per_s: f64,
     /// Memory usage (MB)
     pub memory_mb: f64,
     /// Active process/thread count
@@ -1026,6 +1030,8 @@ impl Database {
                     peak_power_w: r.get(9)?,
                     live_power_w: 0.0,
                     live_cpu_pct: 0.0,
+                    live_gpu_pct: 0.0,
+                    io_mb_per_s: 0.0,
                     memory_mb: r.get(10)?,
                     pids_count: r.get::<_, i64>(11)? as u32,
                     is_frozen: false,
@@ -1041,6 +1047,8 @@ impl Database {
             if let Some(existing) = rows.iter_mut().find(|r| r.app_name == live.app_name) {
                 existing.live_power_w = live.live_power_w;
                 existing.live_cpu_pct = live.live_cpu_pct;
+                existing.live_gpu_pct = live.live_gpu_pct;
+                existing.io_mb_per_s = live.io_mb_per_s;
                 existing.memory_mb = live.memory_mb;
                 existing.pids_count = live.pids_count;
                 existing.is_frozen = live.is_frozen;
@@ -1064,6 +1072,8 @@ impl Database {
                     peak_power_w: live.live_power_w,
                     live_power_w: live.live_power_w,
                     live_cpu_pct: live.live_cpu_pct,
+                    live_gpu_pct: live.live_gpu_pct,
+                    io_mb_per_s: live.io_mb_per_s,
                     memory_mb: live.memory_mb,
                     pids_count: live.pids_count,
                     is_frozen: live.is_frozen,
@@ -1386,6 +1396,7 @@ mod tests {
             boot_id: "b1".to_string(),
             suspended_total_secs: 0.0,
             charge_limit_pct: Some(80),
+            hardware: Default::default(),
         };
         db.record_battery_snapshot(&snap).unwrap();
         let hist = db.get_health_history(7);
@@ -1409,6 +1420,8 @@ mod tests {
             focused_secs: 2.5,
             live_power_w: 6.0,
             live_cpu_pct: 20.0,
+            live_gpu_pct: 0.0,
+            io_mb_per_s: 0.0,
             memory_mb: 300.0,
             pids_count: 8,
             is_frozen: false,
@@ -1459,6 +1472,7 @@ mod tests {
             boot_id: "boot-uuid-1234".to_string(),
             suspended_total_secs: susp,
             charge_limit_pct: None,
+            hardware: Default::default(),
         };
 
         db.record_battery_snapshot(&mk_snap(base, 80.0, 0.0)).unwrap();

@@ -1147,6 +1147,7 @@ Waterfox = 12.5
             boot_id: "b1".to_string(),
             suspended_total_secs: 0.0,
             charge_limit_pct: None,
+            hardware: Default::default(),
         };
         let active_focused_delta = vec![AppDeltaUsage {
             app_name: "Ghostty".to_string(),
@@ -1160,6 +1161,8 @@ Waterfox = 12.5
             focused_secs: 5.0,
             live_power_w: 2.0,
             live_cpu_pct: 4.0,
+            live_gpu_pct: 0.0,
+            io_mb_per_s: 0.0,
             memory_mb: 100.0,
             pids_count: 2,
             is_frozen: false,

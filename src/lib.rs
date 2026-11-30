@@ -61,6 +61,10 @@ enum Commands {
         #[arg(short, long, default_value_t = 15)]
         top: usize,
 
+        /// Expand top child processes inside a specific application (e.g., --expand Ghostty)
+        #[arg(long)]
+        expand: Option<String>,
+
         /// Output as JSON
         #[arg(long)]
         json: bool,
@@ -291,7 +295,7 @@ pub fn run() -> Result<()> {
     let cli = Cli::parse();
 
     if cli.summary {
-        return print_summary(0, 15, false);
+        return print_summary(0, 15, None, false);
     }
 
     match cli.command.unwrap_or(Commands::Tui) {
@@ -299,7 +303,12 @@ pub fn run() -> Result<()> {
             let db = Database::open(&default_db_path())?;
             tui::run_tui(db)
         }
-        Commands::Summary { hours, top, json } => print_summary(hours, top, json),
+        Commands::Summary {
+            hours,
+            top,
+            expand,
+            json,
+        } => print_summary(hours, top, expand.as_deref(), json),
         Commands::Optimize { dry_run, yes } => run_cli_optimize(dry_run, yes),
         Commands::Freeze { app } => {
             let msg = set_app_frozen(&app, true)?;
@@ -877,7 +886,35 @@ pub fn run() -> Result<()> {
     }
 }
 
-fn print_summary(hours: u64, top: usize, json: bool) -> Result<()> {
+fn format_hardware_telemetry_line(hw: &crate::battery::HardwareTelemetry) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(w) = hw.hwmon_power_w {
+        let lbl = hw.hwmon_power_source.as_deref().unwrap_or("SoC");
+        parts.push(format!("{lbl} {w:.1}W"));
+    }
+    if let Some(gpu) = hw.gpu_busy_pct {
+        parts.push(format!("GPU {gpu}%"));
+    }
+    if let Some(t) = hw.cpu_temp_c {
+        parts.push(format!("CPU {t:.0}°C"));
+    }
+    if let Some(t) = hw.gpu_temp_c {
+        parts.push(format!("GPU {t:.0}°C"));
+    }
+    if let Some(t) = hw.nvme_temp_c {
+        parts.push(format!("NVMe {t:.0}°C"));
+    }
+    if let Some(rpm) = hw.fan_rpm {
+        parts.push(format!("Fan {rpm} RPM"));
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" · "))
+    }
+}
+
+fn print_summary(hours: u64, top: usize, expand: Option<&str>, json: bool) -> Result<()> {
     let db = Database::open(&default_db_path())?;
     let bat = read_battery_snapshot()?;
     let daemon_active = service::is_daemon_active(&db);
@@ -904,12 +941,16 @@ fn print_summary(hours: u64, top: usize, json: bool) -> Result<()> {
             .unwrap_or(std::cmp::Ordering::Equal)
     });
 
+    let expanded_procs = expand.map(|name| crate::apps::read_app_child_processes(name, 10));
+
     if json {
         let out = serde_json::json!({
             "battery": bat,
             "since_timestamp": since_ts,
             "autopilot_enabled": is_autopilot_enabled(&db),
             "drain_stats": drain_stats,
+            "expanded_app": expand,
+            "expanded_processes": expanded_procs,
             "apps": apps.into_iter().take(top).map(|a| serde_json::json!({
                 "app_name": a.app_name,
                 "category": a.category,
@@ -921,6 +962,8 @@ fn print_summary(hours: u64, top: usize, json: bool) -> Result<()> {
                 "energy_wh": a.energy_wh,
                 "live_power_w": a.live_power_w,
                 "live_cpu_pct": a.live_cpu_pct,
+                "live_gpu_pct": a.live_gpu_pct,
+                "io_mb_per_s": a.io_mb_per_s,
                 "cpu_secs": a.cpu_secs,
                 "memory_mb": a.memory_mb,
                 "pids_count": a.pids_count,
@@ -981,6 +1024,10 @@ fn print_summary(hours: u64, top: usize, json: bool) -> Result<()> {
         "│ Screen-On Time: {:<10}   Sleep/Suspend Drain: {:<34} │",
         sot_fmt, sleep_fmt
     );
+    if let Some(hw_line) = format_hardware_telemetry_line(&bat.hardware) {
+        let clipped: String = hw_line.chars().take(75).collect();
+        println!("│ Sensors: {:<77} │", clipped);
+    }
     println!("╰────────────────────────────────────────────────────────────────────────────────────────╯");
     println!();
     println!(
@@ -1014,6 +1061,27 @@ fn print_summary(hours: u64, top: usize, json: bool) -> Result<()> {
             app.live_power_w,
             app.memory_mb
         );
+    }
+    if let (Some(app_label), Some(procs)) = (expand, expanded_procs) {
+        println!();
+        println!("  🔍 Top Child Processes inside `{app_label}`:");
+        if procs.is_empty() {
+            println!("     (no active child processes found)");
+        } else {
+            println!("     {:<8} {:<18} {:>9} {:>9}  Command", "PID", "Process", "CPU Time", "RAM");
+            println!("     ──────────────────────────────────────────────────────────────────────");
+            for p in procs {
+                let cmd_short: String = p.cmdline.chars().take(42).collect();
+                println!(
+                    "     {:<8} {:<18} {:>8.1}s {:>6.0} MB  {}",
+                    p.pid,
+                    p.name.chars().take(18).collect::<String>(),
+                    p.cpu_secs,
+                    p.memory_mb,
+                    cmd_short
+                );
+            }
+        }
     }
     println!();
     println!("  Tip: Run `battery` for the interactive TUI, `battery autopilot` for Smart Saver rules, or `battery optimize`.");
@@ -1193,6 +1261,19 @@ fn run_doctor() -> Result<()> {
         );
     } else {
         println!("ℹ Hardware RAPL:        not exposed on this platform");
+    }
+
+    let hw = crate::battery::read_hardware_telemetry();
+    if let Some(w) = hw.hwmon_power_w {
+        let src = hw.hwmon_power_source.as_deref().unwrap_or("hwmon");
+        println!(
+            "✔ Hardware Power:       {src} ({w:.2} W — unprivileged hwmon sensor active)"
+        );
+    } else {
+        println!("ℹ Hardware Power:       no unprivileged compute/GPU hwmon power sensor detected");
+    }
+    if let Some(hw_line) = format_hardware_telemetry_line(&hw) {
+        println!("✔ Thermals & GPU:       {hw_line}");
     }
 
     match crate::power::get_power_profile() {
@@ -1421,6 +1502,7 @@ fn measure_calibration_phase(
     let mut min_step_wh: Option<f64> = None;
     let mut power_now_samples = Vec::new();
     let mut rolling_samples = Vec::new();
+    let mut hwmon_power_samples = Vec::new();
     let mut last_snap = start_snap.clone();
 
     for _ in 0..secs {
@@ -1447,6 +1529,9 @@ fn measure_calibration_phase(
         if snap.power_w > 0.1 {
             power_now_samples.push(snap.power_w);
         }
+        if let Some(hw_w) = snap.hardware.hwmon_power_w {
+            hwmon_power_samples.push(hw_w);
+        }
         last_snap = snap;
     }
 
@@ -1462,7 +1547,15 @@ fn measure_calibration_phase(
             (0.05..100.0).contains(&w).then_some(w)
         }
         _ => None,
-    };
+    }
+    .or_else(|| {
+        if hwmon_power_samples.is_empty() {
+            None
+        } else {
+            let mean = hwmon_power_samples.iter().sum::<f64>() / hwmon_power_samples.len() as f64;
+            (0.05..100.0).contains(&mean).then_some(mean)
+        }
+    });
     let gauge_step = min_step_wh.unwrap_or(0.01);
     let mean_power_now = if power_now_samples.is_empty() {
         None

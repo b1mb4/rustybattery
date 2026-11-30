@@ -39,6 +39,26 @@ impl BatteryStatus {
     }
 }
 
+/// Unprivileged hardware telemetry from `/sys/class/hwmon` and `/sys/class/drm` (`v0.15.0`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct HardwareTelemetry {
+    /// Hardware-measured APU/SoC/GPU package power in Watts (e.g. `amdgpu` PPT or dGPU `power1_average`/`power1_input`)
+    pub hwmon_power_w: Option<f64>,
+    /// Source driver/label for `hwmon_power_w` (e.g. `"amdgpu:PPT"`, `"i915"`)
+    pub hwmon_power_source: Option<String>,
+    /// GPU utilization percentage (0..100%) from `/sys/class/drm/card*/device/gpu_busy_percent`
+    pub gpu_busy_pct: Option<u8>,
+    /// CPU package temperature in Celsius (`k10temp`, `coretemp`, `zenpower`, `acpitz`)
+    pub cpu_temp_c: Option<f64>,
+    /// GPU temperature in Celsius (`amdgpu`, `nouveau`, `i915`, `xe`)
+    pub gpu_temp_c: Option<f64>,
+    /// NVMe composite temperature in Celsius (`nvme`)
+    pub nvme_temp_c: Option<f64>,
+    /// Chassis/CPU cooling fan speed in RPM (`asus`, `thinkpad`, `dell_smm`, etc.)
+    pub fan_rpm: Option<u32>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BatterySnapshot {
     pub timestamp: i64,
@@ -77,6 +97,9 @@ pub struct BatterySnapshot {
     pub suspended_total_secs: f64,
     /// Optional battery charge limit threshold (`charge_control_end_threshold`, e.g. 80%)
     pub charge_limit_pct: Option<u8>,
+    /// Unprivileged hwmon/DRM hardware power, GPU load, temperatures, and fan speed
+    #[serde(default)]
+    pub hardware: HardwareTelemetry,
 }
 
 fn clock_secs(clock: libc::clockid_t) -> f64 {
@@ -186,6 +209,130 @@ pub fn read_rapl_package_energy_uj_in(paths: &Paths) -> Option<u64> {
 /// Reads cumulative hardware CPU package energy in microjoules (`energy_uj`) from Intel/AMD RAPL if readable.
 pub fn read_rapl_package_energy_uj() -> Option<u64> {
     read_rapl_package_energy_uj_in(&Paths::real())
+}
+
+fn is_compute_power_hwmon_driver(name_lower: &str) -> bool {
+    matches!(
+        name_lower,
+        "amdgpu"
+            | "amd_energy"
+            | "zenergy"
+            | "zenpower"
+            | "nouveau"
+            | "i915"
+            | "xe"
+            | "coretemp"
+            | "k10temp"
+    )
+}
+
+fn read_hwmon_temp_c(dir: &Path) -> Option<f64> {
+    let raw = read_i64(&dir.join("temp1_input"))?;
+    let c = raw as f64 / 1000.0;
+    (-20.0..=125.0).contains(&c).then_some(c)
+}
+
+/// Reads unprivileged hardware telemetry from `/sys/class/hwmon` (APU/GPU PPT power, CPU/GPU/NVMe
+/// temperatures, fan RPM) and `/sys/class/drm` (`gpu_busy_percent`).
+pub fn read_hardware_telemetry_in(paths: &Paths) -> HardwareTelemetry {
+    let mut out = HardwareTelemetry::default();
+    let mut power_sum_w = 0.0_f64;
+    let mut power_sources: Vec<String> = Vec::new();
+    let mut fallback_acpi_temp: Option<f64> = None;
+
+    if let Ok(entries) = fs::read_dir(paths.hwmon()) {
+        let mut hwmon_dirs: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        hwmon_dirs.sort();
+
+        for dir in hwmon_dirs {
+            let Some(name) = read_trimmed(&dir.join("name")) else {
+                continue;
+            };
+            let lower = name.to_lowercase();
+
+            // 1. Compute / APU / GPU power (`power1_average` preferred over `power1_input`),
+            // explicitly excluding battery/AC/USB-C power supplies (`BAT0`, `AC0`, `ucsi*`).
+            if is_compute_power_hwmon_driver(&lower) {
+                if let Some(uw) = read_u64(&dir.join("power1_average"))
+                    .or_else(|| read_u64(&dir.join("power1_input")))
+                {
+                    let w = uw as f64 / 1_000_000.0;
+                    if (0.05..250.0).contains(&w) {
+                        power_sum_w += w;
+                        let label = read_trimmed(&dir.join("power1_label"));
+                        let src = match label {
+                            Some(lbl) if !lbl.is_empty() => format!("{name}:{lbl}"),
+                            _ => name.clone(),
+                        };
+                        power_sources.push(src);
+                    }
+                }
+            }
+
+            // 2. Temperatures (CPU, GPU, NVMe)
+            if matches!(
+                lower.as_str(),
+                "k10temp" | "coretemp" | "zenpower" | "zenergy" | "cpu_thermal"
+            ) {
+                if out.cpu_temp_c.is_none() {
+                    out.cpu_temp_c = read_hwmon_temp_c(&dir);
+                }
+            } else if lower == "acpitz" {
+                if fallback_acpi_temp.is_none() {
+                    fallback_acpi_temp = read_hwmon_temp_c(&dir);
+                }
+            } else if matches!(lower.as_str(), "amdgpu" | "nouveau" | "i915" | "xe") {
+                if out.gpu_temp_c.is_none() {
+                    out.gpu_temp_c = read_hwmon_temp_c(&dir);
+                }
+            } else if lower == "nvme" && out.nvme_temp_c.is_none() {
+                out.nvme_temp_c = read_hwmon_temp_c(&dir);
+            }
+
+            // 3. Fan RPM
+            if out.fan_rpm.is_none()
+                && !lower.starts_with("bat")
+                && !lower.starts_with("ac")
+            {
+                if let Some(rpm) = read_u64(&dir.join("fan1_input")) {
+                    if rpm <= 20_000 {
+                        out.fan_rpm = Some(rpm as u32);
+                    }
+                }
+            }
+        }
+    }
+
+    if out.cpu_temp_c.is_none() {
+        out.cpu_temp_c = fallback_acpi_temp;
+    }
+    if power_sum_w > 0.05 && !power_sources.is_empty() {
+        out.hwmon_power_w = Some(power_sum_w);
+        out.hwmon_power_source = Some(power_sources.join("+"));
+    }
+
+    // 4. GPU utilization from `/sys/class/drm/card*/device/gpu_busy_percent`
+    if let Ok(entries) = fs::read_dir(paths.drm()) {
+        let mut max_busy: Option<u8> = None;
+        for entry in entries.flatten() {
+            let fname = entry.file_name().to_string_lossy().to_string();
+            if !fname.starts_with("card") || fname.contains('-') {
+                continue;
+            }
+            if let Some(pct) = read_u64(&entry.path().join("device/gpu_busy_percent")) {
+                let clamped = pct.min(100) as u8;
+                max_busy = Some(max_busy.map_or(clamped, |cur| cur.max(clamped)));
+            }
+        }
+        out.gpu_busy_pct = max_busy;
+    }
+
+    out
+}
+
+/// Reads live unprivileged hardware telemetry from `/sys/class/hwmon` and `/sys/class/drm`.
+pub fn read_hardware_telemetry() -> HardwareTelemetry {
+    read_hardware_telemetry_in(&Paths::real())
 }
 
 pub fn is_screen_on() -> bool {
@@ -467,6 +614,7 @@ pub fn read_battery_snapshot_with_paths(paths: &Paths) -> Result<BatterySnapshot
         boot_id: current_boot_id(),
         suspended_total_secs: suspended_total_secs(),
         charge_limit_pct,
+        hardware: read_hardware_telemetry_in(paths),
     })
 }
 
@@ -600,4 +748,59 @@ pub fn load_upower_history(energy_full_wh: f64) -> Vec<UpowerHistoryPoint> {
     }
 
     points
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hardware_telemetry_reads_amdgpu_ppt_thermals_fan_and_excludes_battery_hwmon() {
+        let uniq = format!(
+            "rb_hwmon_{}_{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        );
+        let root = std::env::temp_dir().join(uniq);
+        let h_bat = root.join("sys/class/hwmon/hwmon0");
+        let h_gpu = root.join("sys/class/hwmon/hwmon1");
+        let h_cpu = root.join("sys/class/hwmon/hwmon2");
+        let h_nvme = root.join("sys/class/hwmon/hwmon3");
+        let h_fan = root.join("sys/class/hwmon/hwmon4");
+        let drm_card = root.join("sys/class/drm/card1/device");
+        for d in [&h_bat, &h_gpu, &h_cpu, &h_nvme, &h_fan, &drm_card] {
+            fs::create_dir_all(d).unwrap();
+        }
+
+        // Battery hwmon MUST be ignored for hwmon_power_w
+        fs::write(h_bat.join("name"), "BAT0\n").unwrap();
+        fs::write(h_bat.join("power1_input"), "19000000\n").unwrap();
+
+        fs::write(h_gpu.join("name"), "amdgpu\n").unwrap();
+        fs::write(h_gpu.join("power1_label"), "PPT\n").unwrap();
+        fs::write(h_gpu.join("power1_input"), "6500000\n").unwrap();
+        fs::write(h_gpu.join("temp1_input"), "46000\n").unwrap();
+
+        fs::write(h_cpu.join("name"), "k10temp\n").unwrap();
+        fs::write(h_cpu.join("temp1_input"), "49500\n").unwrap();
+
+        fs::write(h_nvme.join("name"), "nvme\n").unwrap();
+        fs::write(h_nvme.join("temp1_input"), "36000\n").unwrap();
+
+        fs::write(h_fan.join("name"), "asus\n").unwrap();
+        fs::write(h_fan.join("fan1_input"), "2400\n").unwrap();
+
+        fs::write(drm_card.join("gpu_busy_percent"), "37\n").unwrap();
+
+        let hw = read_hardware_telemetry_in(&Paths::from_root(&root));
+        let _ = fs::remove_dir_all(&root);
+
+        assert!((hw.hwmon_power_w.unwrap() - 6.5).abs() < 1e-6);
+        assert_eq!(hw.hwmon_power_source.as_deref(), Some("amdgpu:PPT"));
+        assert!((hw.cpu_temp_c.unwrap() - 49.5).abs() < 1e-6);
+        assert!((hw.gpu_temp_c.unwrap() - 46.0).abs() < 1e-6);
+        assert!((hw.nvme_temp_c.unwrap() - 36.0).abs() < 1e-6);
+        assert_eq!(hw.fan_rpm, Some(2400));
+        assert_eq!(hw.gpu_busy_pct, Some(37));
+    }
 }
