@@ -921,7 +921,7 @@ mod tests {
     #[test]
     fn wear_projection_estimates_monthly_degradation_and_eta() {
         let day = 86_400;
-        let pts = vec![
+        let pts = [
             BatteryHealthPoint {
                 day_ts: 100 * day,
                 energy_full_wh: 55.0,

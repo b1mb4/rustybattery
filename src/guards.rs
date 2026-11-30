@@ -25,7 +25,8 @@ struct SystemGuardSnapshot {
     gnome_inhibitor_apps: HashSet<String>,
 }
 
-static SNAPSHOT_CACHE: Mutex<Option<(Instant, Arc<SystemGuardSnapshot>)>> = Mutex::new(None);
+type SnapshotCacheEntry = (Instant, Arc<SystemGuardSnapshot>);
+static SNAPSHOT_CACHE: Mutex<Option<SnapshotCacheEntry>> = Mutex::new(None);
 const SNAPSHOT_TTL: Duration = Duration::from_secs(15);
 
 /// Walks `PPid` from the current process up to PID 1 and returns `true` if any ancestor
@@ -476,12 +477,13 @@ fn has_active_alsa_or_pulse_audio(
 
     // 2. Check cached PipeWire / PulseAudio sink-inputs & source-outputs per stream block by PID
     let mut any_pactl_ok = false;
-    for maybe_text in [&snap.pactl_sink_inputs, &snap.pactl_source_outputs] {
-        if let Some(text) = maybe_text {
-            any_pactl_ok = true;
-            if pactl_output_has_active_stream_for_pids(text, pids, app_name, allow_name_fallback) {
-                return AudioGuardState::Active;
-            }
+    for text in [&snap.pactl_sink_inputs, &snap.pactl_source_outputs]
+        .into_iter()
+        .flatten()
+    {
+        any_pactl_ok = true;
+        if pactl_output_has_active_stream_for_pids(text, pids, app_name, allow_name_fallback) {
+            return AudioGuardState::Active;
         }
     }
 
@@ -675,7 +677,7 @@ Firefox         1000 user            4242  firefox         idle   Playing video 
         );
         assert_eq!(
             paths,
-            vec![
+            [
                 "/org/gnome/SessionManager/Inhibitor58",
                 "/org/gnome/SessionManager/Inhibitor222",
             ]
