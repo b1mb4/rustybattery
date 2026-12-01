@@ -100,7 +100,7 @@ pub fn run_statusbar(format: &str, top_n: usize, config_snippet: Option<&str>) -
     }
 
     let db = Database::open(&default_db_path())?;
-    let (bat, live_deltas) = if let Some(cached) = read_cached_status(20) {
+    let (bat, live_deltas) = if let Some(cached) = read_cached_status(25) {
         cached
     } else {
         let bat = read_battery_snapshot()?;

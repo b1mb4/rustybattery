@@ -56,6 +56,10 @@ impl Paths {
     pub fn drm(&self) -> PathBuf {
         self.sysfs.join("class/drm")
     }
+
+    pub fn boot_id(&self) -> PathBuf {
+        self.procfs.join("sys/kernel/random/boot_id")
+    }
 }
 
 /// Restricts a file containing per-app telemetry or config to owner-only read/write (`0600`).

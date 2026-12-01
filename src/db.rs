@@ -314,6 +314,7 @@ impl Database {
             self.exec(
                 "PRAGMA journal_mode=WAL;
                  PRAGMA synchronous=NORMAL;
+                 PRAGMA journal_size_limit=1048576;
                  CREATE INDEX IF NOT EXISTS idx_app_usage_name_ts
                      ON app_usage_buckets(app_name, bucket_ts);",
             )?;
@@ -324,6 +325,7 @@ impl Database {
             "PRAGMA auto_vacuum = INCREMENTAL;
              PRAGMA journal_mode=WAL;
              PRAGMA synchronous=NORMAL;
+             PRAGMA journal_size_limit=1048576;
              CREATE TABLE IF NOT EXISTS boots (
                  id INTEGER PRIMARY KEY AUTOINCREMENT,
                  boot_id TEXT UNIQUE NOT NULL
@@ -522,8 +524,11 @@ impl Database {
         Ok(())
     }
 
-    pub fn record_battery_snapshot(&self, snap: &BatterySnapshot) -> Result<()> {
-        let tx = self.conn.unchecked_transaction()?;
+    fn record_battery_snapshot_in_tx(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        snap: &BatterySnapshot,
+    ) -> Result<()> {
         let full_threshold = snap
             .charge_limit_pct
             .unwrap_or(95)
@@ -641,6 +646,12 @@ impl Database {
                 }
             }
         }
+        Ok(())
+    }
+
+    pub fn record_battery_snapshot(&self, snap: &BatterySnapshot) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        self.record_battery_snapshot_in_tx(&tx, snap)?;
         tx.commit()?;
         Ok(())
     }
@@ -675,56 +686,99 @@ impl Database {
         self.record_app_deltas_at(bucket_ts, deltas)
     }
 
+    fn record_app_deltas_in_tx(
+        tx: &rusqlite::Transaction<'_>,
+        bucket_ts: i64,
+        deltas: &[AppDeltaUsage],
+    ) -> Result<()> {
+        if deltas.is_empty() {
+            return Ok(());
+        }
+        let mut stmt = tx.prepare_cached(
+            "INSERT INTO app_usage_buckets
+             (bucket_ts, app_name, category, unit_hint, battery_pct, focused_battery_pct, focused_secs, energy_wh, cpu_secs, active_secs, peak_power_w, memory_mb, pids_count, confidence)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+             ON CONFLICT(bucket_ts, app_name) DO UPDATE SET
+                 battery_pct = battery_pct + excluded.battery_pct,
+                 focused_battery_pct = focused_battery_pct + excluded.focused_battery_pct,
+                 focused_secs = focused_secs + excluded.focused_secs,
+                 energy_wh = energy_wh + excluded.energy_wh,
+                 cpu_secs = cpu_secs + excluded.cpu_secs,
+                 active_secs = active_secs + excluded.active_secs,
+                 peak_power_w = MAX(peak_power_w, excluded.peak_power_w),
+                 memory_mb = excluded.memory_mb,
+                 pids_count = excluded.pids_count,
+                 confidence = CASE
+                     WHEN app_usage_buckets.confidence = 'estimated' OR excluded.confidence = 'estimated' THEN 'estimated'
+                     WHEN app_usage_buckets.confidence = 'modelled' OR excluded.confidence = 'modelled' THEN 'modelled'
+                     ELSE excluded.confidence
+                 END;",
+        )?;
+        for d in deltas {
+            if d.cpu_secs <= 0.0 && d.battery_pct <= 0.0 {
+                continue;
+            }
+            stmt.execute(params![
+                bucket_ts,
+                d.app_name,
+                d.category,
+                d.unit_hint,
+                d.battery_pct,
+                d.focused_battery_pct,
+                d.focused_secs,
+                d.energy_wh,
+                d.cpu_secs,
+                d.active_secs,
+                d.live_power_w,
+                d.memory_mb,
+                d.pids_count as i64,
+                d.confidence.as_str()
+            ])?;
+        }
+        Ok(())
+    }
+
     pub fn record_app_deltas_at(&self, bucket_ts: i64, deltas: &[AppDeltaUsage]) -> Result<()> {
         if deltas.is_empty() {
             return Ok(());
         }
         let tx = self.conn.unchecked_transaction()?;
-        {
-            let mut stmt = tx.prepare_cached(
-                "INSERT INTO app_usage_buckets
-                 (bucket_ts, app_name, category, unit_hint, battery_pct, focused_battery_pct, focused_secs, energy_wh, cpu_secs, active_secs, peak_power_w, memory_mb, pids_count, confidence)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
-                 ON CONFLICT(bucket_ts, app_name) DO UPDATE SET
-                     battery_pct = battery_pct + excluded.battery_pct,
-                     focused_battery_pct = focused_battery_pct + excluded.focused_battery_pct,
-                     focused_secs = focused_secs + excluded.focused_secs,
-                     energy_wh = energy_wh + excluded.energy_wh,
-                     cpu_secs = cpu_secs + excluded.cpu_secs,
-                     active_secs = active_secs + excluded.active_secs,
-                     peak_power_w = MAX(peak_power_w, excluded.peak_power_w),
-                     memory_mb = excluded.memory_mb,
-                     pids_count = excluded.pids_count,
-                     confidence = CASE
-                         WHEN app_usage_buckets.confidence = 'estimated' OR excluded.confidence = 'estimated' THEN 'estimated'
-                         WHEN app_usage_buckets.confidence = 'modelled' OR excluded.confidence = 'modelled' THEN 'modelled'
-                         ELSE excluded.confidence
-                     END;",
+        Self::record_app_deltas_in_tx(&tx, bucket_ts, deltas)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Commits a batch of buffered daemon ticks (battery snapshots, per-app usage deltas, and
+    /// optional heartbeat timestamp) inside a single SQLite transaction to minimize SSD fsyncs.
+    pub fn record_batched_ticks(
+        &self,
+        snaps: &[BatterySnapshot],
+        delta_batches: &[(i64, Vec<AppDeltaUsage>)],
+        heartbeat_ts: Option<i64>,
+    ) -> Result<()> {
+        if snaps.is_empty() && delta_batches.is_empty() && heartbeat_ts.is_none() {
+            return Ok(());
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        for snap in snaps {
+            self.record_battery_snapshot_in_tx(&tx, snap)?;
+        }
+        for (bucket_ts, deltas) in delta_batches {
+            Self::record_app_deltas_in_tx(&tx, *bucket_ts, deltas)?;
+        }
+        if let Some(hb) = heartbeat_ts {
+            tx.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES ('daemon_heartbeat_ts', ?1)",
+                [hb.to_string()],
             )?;
-            for d in deltas {
-                if d.cpu_secs <= 0.0 && d.battery_pct <= 0.0 {
-                    continue;
-                }
-                stmt.execute(params![
-                    bucket_ts,
-                    d.app_name,
-                    d.category,
-                    d.unit_hint,
-                    d.battery_pct,
-                    d.focused_battery_pct,
-                    d.focused_secs,
-                    d.energy_wh,
-                    d.cpu_secs,
-                    d.active_secs,
-                    d.live_power_w,
-                    d.memory_mb,
-                    d.pids_count as i64,
-                    d.confidence.as_str()
-                ])?;
-            }
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// Runs a non-blocking passive WAL checkpoint so `-wal` stays bounded under `journal_size_limit`.
+    pub fn checkpoint_wal_passive(&self) {
+        let _ = self.exec("PRAGMA wal_checkpoint(PASSIVE);");
     }
 
     /// Timestamp the battery was last unplugged or reached full/charge-limit capacity.
@@ -1146,12 +1200,36 @@ impl Database {
         report.deleted_battery_rows =
             tx.execute("DELETE FROM battery_samples WHERE timestamp < ?1", [max_cutoff])?;
         report.downsampled_rows = tx.execute(
-            "DELETE FROM battery_samples
-             WHERE timestamp < ?1
-               AND timestamp NOT IN (
-                   SELECT MIN(timestamp) FROM battery_samples
-                   WHERE timestamp < ?1 GROUP BY timestamp / 60
-               )",
+            "WITH ranked AS (
+                 SELECT timestamp,
+                        status,
+                        screen_on,
+                        boot_ref,
+                        boot_id,
+                        suspended_secs,
+                        LAG(status) OVER (ORDER BY timestamp) AS prev_status,
+                        LAG(screen_on) OVER (ORDER BY timestamp) AS prev_screen_on,
+                        LAG(boot_ref) OVER (ORDER BY timestamp) AS prev_boot_ref,
+                        LAG(boot_id) OVER (ORDER BY timestamp) AS prev_boot_id,
+                        LAG(suspended_secs) OVER (ORDER BY timestamp) AS prev_suspended,
+                        LEAD(suspended_secs) OVER (ORDER BY timestamp) AS next_suspended,
+                        LEAD(boot_ref) OVER (ORDER BY timestamp) AS next_boot_ref,
+                        ROW_NUMBER() OVER (PARTITION BY timestamp / 60 ORDER BY timestamp) AS rn
+                 FROM battery_samples
+                 WHERE timestamp < ?1
+             )
+             DELETE FROM battery_samples
+             WHERE timestamp IN (
+                 SELECT timestamp FROM ranked
+                 WHERE rn > 1
+                   AND status = prev_status
+                   AND screen_on = prev_screen_on
+                   AND boot_ref = prev_boot_ref
+                   AND boot_id = prev_boot_id
+                   AND (prev_suspended IS NULL OR ABS(suspended_secs - prev_suspended) < 30.0)
+                   AND (next_suspended IS NULL OR ABS(next_suspended - suspended_secs) < 30.0)
+                   AND (next_boot_ref IS NULL OR next_boot_ref = boot_ref)
+             )",
             [raw_cutoff],
         )?;
         report.deleted_app_rows =
@@ -1563,5 +1641,145 @@ mod tests {
         assert_eq!(sessions.len(), 2);
         assert_eq!(sessions[0].start_ts, 1_700_045_000);
         assert_eq!(sessions[1].start_ts, 1_700_000_002);
+    }
+
+    #[test]
+    fn batched_ticks_commit_atomically_with_heartbeat() {
+        let db = Database::open_in_memory().unwrap();
+        let base = 1_700_100_000_i64;
+        let mk_snap = |ts: i64, pct: f64| BatterySnapshot {
+            timestamp: ts,
+            device_name: "BAT0".to_string(),
+            manufacturer: "Test".to_string(),
+            model_name: "Test".to_string(),
+            technology: "Li-ion".to_string(),
+            capacity_pct: pct,
+            capacity_int: pct.round() as u8,
+            status: BatteryStatus::Discharging,
+            power_w: 9.0,
+            energy_now_wh: pct * 0.6,
+            energy_full_wh: 60.0,
+            energy_design_wh: 60.0,
+            health_pct: 100.0,
+            voltage_v: 12.0,
+            cycle_count: 15,
+            ac_online: false,
+            time_remaining_mins: Some(240),
+            screen_on: true,
+            boot_id: "boot-batch".to_string(),
+            suspended_total_secs: 0.0,
+            charge_limit_pct: Some(80),
+            hardware: Default::default(),
+        };
+        let mk_delta = |wh: f64| AppDeltaUsage {
+            app_name: "Waterfox".to_string(),
+            category: "Browser".to_string(),
+            unit_hint: "waterfox.scope".to_string(),
+            battery_pct: wh / 0.6,
+            focused_battery_pct: wh / 0.6,
+            energy_wh: wh,
+            cpu_secs: 1.0,
+            active_secs: 5.0,
+            focused_secs: 5.0,
+            live_power_w: 3.0,
+            live_cpu_pct: 20.0,
+            live_gpu_pct: 0.0,
+            io_mb_per_s: 0.0,
+            memory_mb: 500.0,
+            pids_count: 4,
+            is_frozen: false,
+            is_focused: true,
+            confidence: Confidence::MeasuredTotalModelledSplit,
+        };
+        let bucket = (base / 300) * 300;
+        let snaps = [mk_snap(base, 80.0), mk_snap(base + 5, 79.9)];
+        let delta_batches = [
+            (bucket, vec![mk_delta(0.01)]),
+            (bucket, vec![mk_delta(0.02)]),
+        ];
+        db.record_batched_ticks(&snaps, &delta_batches, Some(base + 5))
+            .unwrap();
+        assert_eq!(db.stats().battery_rows, 2);
+        assert_eq!(db.stats().app_rows, 1);
+        assert_eq!(
+            db.get_meta("daemon_heartbeat_ts").as_deref(),
+            Some((base + 5).to_string().as_str())
+        );
+        let apps = db.get_app_breakdown(base - 60, &[]).unwrap();
+        assert!((apps[0].energy_wh - 0.03).abs() < 1e-6);
+    }
+
+    #[test]
+    fn prune_preserves_status_and_sleep_boundary_rows() {
+        let db = Database::open_in_memory().unwrap();
+        let now = 1_750_000_000_i64;
+        // Place samples 10 days ago inside the SAME 60-second minute bucket (so naive MIN(ts) would drop them!)
+        let minute_start = ((now - 10 * 86_400) / 60) * 60;
+        let mk_snap = |ts: i64, status: BatteryStatus, susp: f64| BatterySnapshot {
+            timestamp: ts,
+            device_name: "BAT0".to_string(),
+            manufacturer: "Test".to_string(),
+            model_name: "Test".to_string(),
+            technology: "Li-ion".to_string(),
+            capacity_pct: 80.0,
+            capacity_int: 80,
+            status,
+            power_w: 8.0,
+            energy_now_wh: 48.0,
+            energy_full_wh: 60.0,
+            energy_design_wh: 60.0,
+            health_pct: 100.0,
+            voltage_v: 12.0,
+            cycle_count: 10,
+            ac_online: false,
+            time_remaining_mins: Some(200),
+            screen_on: true,
+            boot_id: "boot-prune".to_string(),
+            suspended_total_secs: susp,
+            charge_limit_pct: None,
+            hardware: Default::default(),
+        };
+
+        // Steady rows inside minute_start..minute_start+60
+        db.record_battery_snapshot(&mk_snap(minute_start, BatteryStatus::Discharging, 0.0))
+            .unwrap();
+        db.record_battery_snapshot(&mk_snap(minute_start + 10, BatteryStatus::Discharging, 0.0))
+            .unwrap(); // redundant -> should be downsampled
+        // Status transition inside the same minute -> MUST survive
+        db.record_battery_snapshot(&mk_snap(minute_start + 20, BatteryStatus::Charging, 0.0))
+            .unwrap();
+        db.record_battery_snapshot(&mk_snap(minute_start + 30, BatteryStatus::Charging, 0.0))
+            .unwrap(); // redundant -> should be downsampled
+        // Pre-sleep & post-sleep boundary rows -> BOTH must survive
+        db.record_battery_snapshot(&mk_snap(minute_start + 40, BatteryStatus::Charging, 0.0))
+            .unwrap();
+        db.record_battery_snapshot(&mk_snap(
+            minute_start + 3640,
+            BatteryStatus::Charging,
+            3595.0,
+        ))
+        .unwrap();
+
+        let report = db.prune_with_retention(now, 90).unwrap();
+        assert_eq!(report.downsampled_rows, 2);
+        let remaining: Vec<i64> = {
+            let mut stmt = db
+                .conn
+                .prepare("SELECT timestamp FROM battery_samples ORDER BY timestamp ASC")
+                .unwrap();
+            stmt.query_map([], |r| r.get(0))
+                .unwrap()
+                .filter_map(|r| r.ok())
+                .collect()
+        };
+        assert_eq!(
+            remaining,
+            [
+                minute_start,
+                minute_start + 20,
+                minute_start + 40,
+                minute_start + 3640
+            ]
+        );
     }
 }

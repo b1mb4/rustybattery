@@ -134,7 +134,7 @@ pub fn is_daemon_active(db: &Database) -> bool {
         .get_meta("daemon_interval_secs")
         .and_then(|s| s.parse::<i64>().ok())
         .unwrap_or(5);
-    let max_age = (interval * 3 + 20).max(35);
+    let max_age = (interval * 4 + 30).max(75);
     if crate::statusbar::read_cached_status(max_age).is_some() {
         return true;
     }
@@ -146,6 +146,21 @@ pub fn is_daemon_active(db: &Database) -> bool {
         }
     }
     false
+}
+
+/// Computes the adaptive daemon sampling interval: slows down to 3x (15–60s) when plugged in
+/// at >=99% (not discharging) or when the screen is off, cutting idle wakeups and CPU use.
+pub fn compute_adaptive_interval_secs(
+    base_secs: u64,
+    snap: &crate::battery::BatterySnapshot,
+) -> u64 {
+    let base = base_secs.clamp(2, 60);
+    let ac_full_idle = snap.ac_online && !snap.status.is_discharging() && snap.capacity_pct >= 99.0;
+    if !snap.screen_on || ac_full_idle {
+        base.saturating_mul(3).clamp(15, 60)
+    } else {
+        base
+    }
 }
 
 pub fn is_service_file_installed() -> bool {
@@ -187,34 +202,36 @@ pub fn run_daemon(interval_secs: u64) -> Result<()> {
     let mut notif_monitor = NotificationMonitor::new(high_drain_threshold_w);
     let mut autopilot = SmartAutopilot::new();
     let mut energy_estimator = RollingEnergyEstimator::new();
-    let sleep_dur = Duration::from_secs(effective_interval);
     let mut prev_snap = read_battery_snapshot().ok();
-    let mut last_hb_write_ts: i64 = 0;
+    let mut pending_snaps: Vec<crate::battery::BatterySnapshot> = Vec::new();
+    let mut pending_deltas: Vec<(i64, Vec<crate::apps::AppDeltaUsage>)> = Vec::new();
+    let mut last_flush_ts: i64 = 0;
+    let mut last_checkpoint_ts: i64 = chrono::Utc::now().timestamp();
 
     println!(
-        "rustybattery daemon started (sampling every {}s -> {})",
-        sleep_dur.as_secs(),
+        "rustybattery daemon started (sampling every {}s, adaptive idle & 30s batched writes -> {})",
+        effective_interval,
         db_path.display()
     );
 
     while !STOP_REQUESTED.load(Ordering::SeqCst) {
-        interruptible_sleep(sleep_dur);
+        let next_interval = prev_snap
+            .as_ref()
+            .map(|s| compute_adaptive_interval_secs(effective_interval, s))
+            .unwrap_or(effective_interval);
+        interruptible_sleep(Duration::from_secs(next_interval));
         if STOP_REQUESTED.load(Ordering::SeqCst) {
             break;
         }
 
         let now = chrono::Utc::now().timestamp();
-        if now - last_hb_write_ts >= 15
-            && db.set_meta("daemon_heartbeat_ts", &now.to_string()).is_ok()
-        {
-            last_hb_write_ts = now;
-        }
-        let _ = db.prune_if_due(now);
 
         if let Ok(snap) = read_battery_snapshot() {
+            let mut slept_gap = false;
             if let Some(prev) = &prev_snap {
                 let slept = snap.suspended_total_secs - prev.suspended_total_secs;
                 if snap.boot_id == prev.boot_id && slept >= 30.0 {
+                    slept_gap = true;
                     let _ = db.record_sleep_session(&crate::db::SleepSession {
                         start_ts: prev.timestamp,
                         end_ts: snap.timestamp,
@@ -226,6 +243,12 @@ pub fn run_daemon(interval_secs: u64) -> Result<()> {
                     });
                 }
             }
+            let status_changed = prev_snap.as_ref().is_some_and(|p| {
+                p.status != snap.status
+                    || p.ac_online != snap.ac_online
+                    || p.screen_on != snap.screen_on
+            });
+
             let power_for_tick = energy_estimator.observe(
                 snap.timestamp,
                 snap.energy_now_wh,
@@ -233,14 +256,35 @@ pub fn run_daemon(interval_secs: u64) -> Result<()> {
                 snap.status.is_discharging(),
             );
 
-            let _ = db.record_battery_snapshot(&snap);
             let (deltas, _) = tracker.sample_delta(
                 power_for_tick,
                 snap.energy_full_wh,
                 snap.status.is_discharging(),
             );
-            let _ = db.record_app_deltas(&deltas);
+            // Update tmpfs status cache every tick for instant TUI / Waybar / CLI reads
             let _ = write_cached_status(&snap, &deltas);
+
+            let bucket_ts = (snap.timestamp / 300) * 300;
+            pending_snaps.push(snap.clone());
+            pending_deltas.push((bucket_ts, deltas.clone()));
+
+            let flush_due = last_flush_ts == 0 || now - last_flush_ts >= 30;
+            if flush_due || status_changed || slept_gap {
+                if db
+                    .record_batched_ticks(&pending_snaps, &pending_deltas, Some(now))
+                    .is_ok()
+                {
+                    pending_snaps.clear();
+                    pending_deltas.clear();
+                    last_flush_ts = now;
+                }
+                let _ = db.prune_if_due(now);
+                if now - last_checkpoint_ts >= 3600 {
+                    db.checkpoint_wal_passive();
+                    last_checkpoint_ts = now;
+                }
+            }
+
             notif_monitor.evaluate(&snap, &deltas);
             notif_monitor.evaluate_budgets(&db, &snap);
             notif_monitor.evaluate_anomalies(&db, &snap, &deltas);
@@ -249,19 +293,55 @@ pub fn run_daemon(interval_secs: u64) -> Result<()> {
         }
     }
 
+    if !pending_snaps.is_empty() || !pending_deltas.is_empty() {
+        let now = chrono::Utc::now().timestamp();
+        let _ = db.record_batched_ticks(&pending_snaps, &pending_deltas, Some(now));
+    }
+    db.checkpoint_wal_passive();
     autopilot.thaw_all(&db);
     let _ = thaw_owned_user_cgroups();
     Ok(())
 }
 
-/// Listens to `systemd-logind` `PrepareForSleep(bool)` via `gdbus monitor` so pre-sleep actions
-/// (blocking Bluetooth, enforcing `power-saver`, dimming keyboard) run before the kernel suspends.
+fn spawn_sleep_delay_inhibitor() -> Option<std::process::Child> {
+    use std::process::Stdio;
+    Command::new("systemd-inhibit")
+        .args([
+            "--what=sleep",
+            "--mode=delay",
+            "--who=RustyBattery",
+            "--why=Running pre-sleep power optimizations",
+            "sleep",
+            "infinity",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()
+}
+
+fn release_child(child: &mut Option<std::process::Child>) {
+    if let Some(mut c) = child.take() {
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+}
+
+/// Listens to `systemd-logind` `PrepareForSleep(bool)` via `gdbus monitor` while holding a
+/// lightweight `systemd-inhibit --mode=delay` lock so pre-sleep actions (blocking Bluetooth,
+/// enforcing `power-saver`, dimming keyboard) always finish before the kernel enters `s2idle`.
 fn spawn_logind_sleep_monitor(db_path: PathBuf) {
     thread::spawn(move || {
         use std::io::{BufRead, BufReader};
         use std::process::Stdio;
 
+        let mut delay_lock = spawn_sleep_delay_inhibitor();
+
         while !STOP_REQUESTED.load(Ordering::SeqCst) {
+            if delay_lock.is_none() {
+                delay_lock = spawn_sleep_delay_inhibitor();
+            }
             let Ok(mut child) = Command::new("gdbus")
                 .args([
                     "monitor",
@@ -275,12 +355,14 @@ fn spawn_logind_sleep_monitor(db_path: PathBuf) {
                 .stderr(Stdio::null())
                 .spawn()
             else {
+                release_child(&mut delay_lock);
                 return;
             };
 
             let Some(stdout) = child.stdout.take() else {
                 let _ = child.kill();
                 let _ = child.wait();
+                release_child(&mut delay_lock);
                 return;
             };
             let mut pre_sleep_snap: Option<crate::battery::BatterySnapshot> = None;
@@ -290,13 +372,17 @@ fn spawn_logind_sleep_monitor(db_path: PathBuf) {
                     let _ = child.kill();
                     break;
                 }
-                if line.contains("PrepareForSleep (true,)") || line.contains("PrepareForSleep (true)") {
+                if line.contains("PrepareForSleep (true,)")
+                    || line.contains("PrepareForSleep (true)")
+                {
                     if let (Ok(snap), Ok(db)) = (read_battery_snapshot(), Database::open(&db_path)) {
                         let on_bat = !snap.ac_online && snap.status.is_discharging();
                         crate::autopilot::handle_sleep_transition(&db, true, on_bat);
                         let _ = db.record_battery_snapshot(&snap);
                         pre_sleep_snap = Some(snap);
                     }
+                    // Release delay lock immediately so logind proceeds directly into suspend
+                    release_child(&mut delay_lock);
                 } else if line.contains("PrepareForSleep (false,)")
                     || line.contains("PrepareForSleep (false)")
                 {
@@ -318,11 +404,17 @@ fn spawn_logind_sleep_monitor(db_path: PathBuf) {
                             }
                         }
                     }
+                    // Re-arm delay lock for the next suspend cycle
+                    if delay_lock.is_none() {
+                        delay_lock = spawn_sleep_delay_inhibitor();
+                    }
                 }
             }
             let _ = child.wait();
             interruptible_sleep(Duration::from_secs(5));
         }
+
+        release_child(&mut delay_lock);
     });
 }
 
@@ -449,5 +541,48 @@ mod tests {
             (mean_w - true_power_w).abs() <= true_power_w * 0.03,
             "mean_w={mean_w} deviated by >3% from {true_power_w}"
         );
+    }
+
+    #[test]
+    fn adaptive_polling_slows_when_ac_full_or_screen_off() {
+        let mut snap = crate::battery::BatterySnapshot {
+            timestamp: 1_700_000_000,
+            device_name: "BAT0".to_string(),
+            manufacturer: "Test".to_string(),
+            model_name: "Test".to_string(),
+            technology: "Li-ion".to_string(),
+            capacity_pct: 60.0,
+            capacity_int: 60,
+            status: crate::battery::BatteryStatus::Discharging,
+            power_w: 9.0,
+            energy_now_wh: 36.0,
+            energy_full_wh: 60.0,
+            energy_design_wh: 60.0,
+            health_pct: 100.0,
+            voltage_v: 12.0,
+            cycle_count: 10,
+            ac_online: false,
+            time_remaining_mins: Some(240),
+            screen_on: true,
+            boot_id: "b1".to_string(),
+            suspended_total_secs: 0.0,
+            charge_limit_pct: None,
+            hardware: Default::default(),
+        };
+        // Normal discharging with screen on -> base interval (5s)
+        assert_eq!(compute_adaptive_interval_secs(5, &snap), 5);
+        // Screen off -> slows to 15s
+        snap.screen_on = false;
+        assert_eq!(compute_adaptive_interval_secs(5, &snap), 15);
+        // Screen on + AC charging at 80% -> stays 5s
+        snap.screen_on = true;
+        snap.ac_online = true;
+        snap.status = crate::battery::BatteryStatus::Charging;
+        snap.capacity_pct = 80.0;
+        assert_eq!(compute_adaptive_interval_secs(5, &snap), 5);
+        // Screen on + AC at 100% Full -> slows to 15s
+        snap.status = crate::battery::BatteryStatus::Full;
+        snap.capacity_pct = 100.0;
+        assert_eq!(compute_adaptive_interval_secs(5, &snap), 15);
     }
 }

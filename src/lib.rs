@@ -490,7 +490,7 @@ pub fn run() -> Result<()> {
                 }
                 "explain" => {
                     let cfg = load_autopilot_config();
-                    let (bat, deltas) = if let Some(cached) = statusbar::read_cached_status(15) {
+                    let (bat, deltas) = if let Some(cached) = statusbar::read_cached_status(25) {
                         cached
                     } else {
                         let bat = read_battery_snapshot()?;

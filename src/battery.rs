@@ -130,19 +130,28 @@ pub fn suspended_total_secs() -> f64 {
     (boottime_secs() - monotonic_secs()).max(0.0)
 }
 
-pub fn current_boot_id() -> String {
-    fs::read_to_string("/proc/sys/kernel/random/boot_id")
+pub fn current_boot_id_in(paths: &Paths) -> String {
+    fs::read_to_string(paths.boot_id())
         .map(|s| s.trim().to_string())
         .unwrap_or_default()
+}
+
+pub fn current_boot_id() -> String {
+    current_boot_id_in(&Paths::real())
 }
 
 /// Estimates internal panel + backlight power draw (W) from sysfs backlight brightness.
 /// Uses configured `display_min_w` and `display_max_w` from `config.toml` (defaults: 0.8 W to 4.5 W).
 pub fn estimate_display_power_w() -> f64 {
-    estimate_display_power_w_with(is_screen_on())
+    let paths = Paths::real();
+    estimate_display_power_w_in(&paths, is_screen_on_in(&paths))
 }
 
 pub fn estimate_display_power_w_with(screen_on: bool) -> f64 {
+    estimate_display_power_w_in(&Paths::real(), screen_on)
+}
+
+pub fn estimate_display_power_w_in(paths: &Paths, screen_on: bool) -> f64 {
     if !screen_on {
         return 0.0;
     }
@@ -150,7 +159,7 @@ pub fn estimate_display_power_w_with(screen_on: bool) -> f64 {
     let min_w = cfg.display_min_w;
     let max_w = cfg.display_max_w.max(min_w);
     let mid_w = 0.5 * (min_w + max_w);
-    let Ok(entries) = fs::read_dir("/sys/class/backlight") else {
+    let Ok(entries) = fs::read_dir(paths.backlight()) else {
         return mid_w;
     };
     for entry in entries.flatten() {
@@ -167,11 +176,25 @@ pub fn estimate_display_power_w_with(screen_on: bool) -> f64 {
     mid_w
 }
 
-fn scan_powercap_dir_packages(dir: &Path) -> Option<u64> {
-    let entries = fs::read_dir(dir).ok()?;
-    let mut total_uj = 0u64;
-    let mut found = false;
+/// A single hardware RAPL package energy reading with its wrap-around range (`max_energy_range_uj`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RaplPackageSample {
+    pub id: String,
+    pub energy_uj: u64,
+    pub max_range_uj: u64,
+}
+
+fn scan_powercap_dir_package_samples(dir: &Path) -> Vec<RaplPackageSample> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
     for entry in entries.flatten() {
+        let fname = entry.file_name().to_string_lossy().to_string();
+        // Exclude MMIO mirror (`intel-rapl-mmio:*`) to prevent double-counting `package-0`
+        if fname.starts_with("intel-rapl-mmio") {
+            continue;
+        }
         let p = entry.path();
         let Some(name) = read_trimmed(&p.join("name")) else {
             continue;
@@ -179,31 +202,85 @@ fn scan_powercap_dir_packages(dir: &Path) -> Option<u64> {
         if name.starts_with("package-") {
             if let Some(v) = read_u64(&p.join("energy_uj")) {
                 if v > 0 {
-                    total_uj = total_uj.saturating_add(v);
-                    found = true;
+                    let max_range_uj = read_u64(&p.join("max_energy_range_uj")).unwrap_or(0);
+                    out.push(RaplPackageSample {
+                        id: fname,
+                        energy_uj: v,
+                        max_range_uj,
+                    });
                 }
             }
         }
     }
-    if found {
-        Some(total_uj)
-    } else {
-        None
-    }
+    out.sort_by(|a, b| a.id.cmp(&b.id));
+    out
 }
 
-/// Reads cumulative hardware CPU package energy (`package-*` domains) in microjoules (`energy_uj`)
-/// from `/sys/class/powercap` if readable, summing across multi-package systems (`N-7`, `E-4`).
-pub fn read_rapl_package_energy_uj_in(paths: &Paths) -> Option<u64> {
+/// Reads per-package RAPL `energy_uj` and `max_energy_range_uj` samples (excluding `intel-rapl-mmio:*`).
+pub fn read_rapl_packages_in(paths: &Paths) -> Vec<RaplPackageSample> {
     let powercap = paths.powercap();
-    if let Some(v) = scan_powercap_dir_packages(&powercap) {
-        return Some(v);
+    let direct = scan_powercap_dir_package_samples(&powercap);
+    if !direct.is_empty() {
+        return direct;
     }
     let nested = powercap.join("intel-rapl");
     if nested.is_dir() {
-        return scan_powercap_dir_packages(&nested);
+        return scan_powercap_dir_package_samples(&nested);
     }
-    None
+    Vec::new()
+}
+
+pub fn read_rapl_packages() -> Vec<RaplPackageSample> {
+    read_rapl_packages_in(&Paths::real())
+}
+
+/// Computes total RAPL energy delta in microjoules across matching packages, accurately handling
+/// 32-bit hardware counter wrap-around via each package's `max_energy_range_uj`.
+pub fn compute_rapl_delta_uj(
+    prev: &[RaplPackageSample],
+    curr: &[RaplPackageSample],
+) -> Option<u64> {
+    if prev.is_empty() || curr.is_empty() {
+        return None;
+    }
+    let mut total_delta = 0u64;
+    let mut matched = false;
+    for c in curr {
+        let Some(p) = prev.iter().find(|p| p.id == c.id) else {
+            continue;
+        };
+        let delta = if c.energy_uj >= p.energy_uj {
+            c.energy_uj - p.energy_uj
+        } else {
+            let max_range = if p.max_range_uj > 0 {
+                p.max_range_uj
+            } else {
+                c.max_range_uj
+            };
+            if max_range > p.energy_uj {
+                (max_range - p.energy_uj).saturating_add(c.energy_uj)
+            } else {
+                continue;
+            }
+        };
+        total_delta = total_delta.saturating_add(delta);
+        matched = true;
+    }
+    matched.then_some(total_delta)
+}
+
+/// Reads cumulative hardware CPU package energy (`package-*` domains) in microjoules (`energy_uj`)
+/// from `/sys/class/powercap` if readable, summing across multi-package systems while excluding
+/// `intel-rapl-mmio:*` mirrors.
+pub fn read_rapl_package_energy_uj_in(paths: &Paths) -> Option<u64> {
+    let pkgs = read_rapl_packages_in(paths);
+    if pkgs.is_empty() {
+        return None;
+    }
+    let total = pkgs
+        .iter()
+        .fold(0u64, |acc, p| acc.saturating_add(p.energy_uj));
+    (total > 0).then_some(total)
 }
 
 /// Reads cumulative hardware CPU package energy in microjoules (`energy_uj`) from Intel/AMD RAPL if readable.
@@ -335,8 +412,8 @@ pub fn read_hardware_telemetry() -> HardwareTelemetry {
     read_hardware_telemetry_in(&Paths::real())
 }
 
-pub fn is_screen_on() -> bool {
-    if let Ok(entries) = fs::read_dir("/sys/class/backlight") {
+pub fn is_screen_on_in(paths: &Paths) -> bool {
+    if let Ok(entries) = fs::read_dir(paths.backlight()) {
         let mut saw_bl = false;
         for entry in entries.flatten() {
             let bl_power = entry.path().join("bl_power");
@@ -352,7 +429,7 @@ pub fn is_screen_on() -> bool {
         }
     }
 
-    if let Ok(entries) = fs::read_dir("/sys/class/drm") {
+    if let Ok(entries) = fs::read_dir(paths.drm()) {
         let mut saw_dpms = false;
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().to_string();
@@ -373,6 +450,10 @@ pub fn is_screen_on() -> bool {
     }
 
     true
+}
+
+pub fn is_screen_on() -> bool {
+    is_screen_on_in(&Paths::real())
 }
 
 fn read_trimmed(path: &Path) -> Option<String> {
@@ -556,13 +637,18 @@ pub fn read_battery_snapshot_with_paths(paths: &Paths) -> Result<BatterySnapshot
     }
 
     let bat_count = bat_dirs.len().max(1);
-    let capacity_int = (cap_sum / (bat_count as u64)).min(100) as u8;
+    let avg_cap_int = (cap_sum / (bat_count as u64)).min(100) as u8;
     let avg_voltage_v = voltage_sum_v / (bat_count as f64);
 
     let capacity_pct = if total_energy_full_wh > 1.0 && total_energy_now_wh > 0.0 {
         ((total_energy_now_wh / total_energy_full_wh) * 100.0).clamp(0.0, 100.0)
     } else {
-        capacity_int as f64
+        avg_cap_int as f64
+    };
+    let capacity_int = if bat_count > 1 && total_energy_full_wh > 1.0 {
+        capacity_pct.round().clamp(0.0, 100.0) as u8
+    } else {
+        avg_cap_int
     };
 
     let health_pct = if total_energy_design_wh > 1.0 {
@@ -610,8 +696,8 @@ pub fn read_battery_snapshot_with_paths(paths: &Paths) -> Result<BatterySnapshot
         cycle_count: max_cycles,
         ac_online,
         time_remaining_mins,
-        screen_on: is_screen_on(),
-        boot_id: current_boot_id(),
+        screen_on: is_screen_on_in(paths),
+        boot_id: current_boot_id_in(paths),
         suspended_total_secs: suspended_total_secs(),
         charge_limit_pct,
         hardware: read_hardware_telemetry_in(paths),
@@ -802,5 +888,95 @@ mod tests {
         assert!((hw.nvme_temp_c.unwrap() - 36.0).abs() < 1e-6);
         assert_eq!(hw.fan_rpm, Some(2400));
         assert_eq!(hw.gpu_busy_pct, Some(37));
+    }
+
+    #[test]
+    fn rapl_excludes_mmio_mirror_and_handles_counter_wraparound() {
+        let uniq = format!(
+            "rb_rapl_mmio_{}_{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        );
+        let root = std::env::temp_dir().join(uniq);
+        let pkg0 = root.join("sys/class/powercap/intel-rapl:0");
+        let mmio0 = root.join("sys/class/powercap/intel-rapl-mmio:0");
+        fs::create_dir_all(&pkg0).unwrap();
+        fs::create_dir_all(&mmio0).unwrap();
+
+        fs::write(pkg0.join("name"), "package-0\n").unwrap();
+        fs::write(pkg0.join("energy_uj"), "1000000\n").unwrap();
+        fs::write(pkg0.join("max_energy_range_uj"), "262143328850\n").unwrap();
+
+        // Duplicate MMIO mirror MUST be excluded so package-0 is not double-counted
+        fs::write(mmio0.join("name"), "package-0\n").unwrap();
+        fs::write(mmio0.join("energy_uj"), "1000000\n").unwrap();
+
+        let paths = Paths::from_root(&root);
+        let pkgs = read_rapl_packages_in(&paths);
+        let total = read_rapl_package_energy_uj_in(&paths);
+        let _ = fs::remove_dir_all(&root);
+
+        assert_eq!(pkgs.len(), 1);
+        assert_eq!(pkgs[0].id, "intel-rapl:0");
+        assert_eq!(total, Some(1_000_000));
+
+        // Wrap-around test: prev near max_range_uj, curr wrapped past 0
+        let prev = [RaplPackageSample {
+            id: "intel-rapl:0".to_string(),
+            energy_uj: 990_000,
+            max_range_uj: 1_000_000,
+        }];
+        let curr = [RaplPackageSample {
+            id: "intel-rapl:0".to_string(),
+            energy_uj: 25_000,
+            max_range_uj: 1_000_000,
+        }];
+        assert_eq!(compute_rapl_delta_uj(&prev, &curr), Some(35_000));
+    }
+
+    #[test]
+    fn dual_battery_capacity_int_is_energy_weighted_and_honors_paths() {
+        let uniq = format!(
+            "rb_dualbat_{}_{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        );
+        let root = std::env::temp_dir().join(uniq);
+        let b0 = root.join("sys/class/power_supply/BAT0");
+        let b1 = root.join("sys/class/power_supply/BAT1");
+        let bl = root.join("sys/class/backlight/amdgpu_bl0");
+        let boot_dir = root.join("proc/sys/kernel/random");
+        for d in [&b0, &b1, &bl, &boot_dir] {
+            fs::create_dir_all(d).unwrap();
+        }
+
+        // BAT0: 24 Wh full, 100% charged (24 Wh now)
+        fs::write(b0.join("type"), "Battery\n").unwrap();
+        fs::write(b0.join("status"), "Discharging\n").unwrap();
+        fs::write(b0.join("capacity"), "100\n").unwrap();
+        fs::write(b0.join("energy_full"), "24000000\n").unwrap();
+        fs::write(b0.join("energy_now"), "24000000\n").unwrap();
+        fs::write(b0.join("energy_full_design"), "24000000\n").unwrap();
+        fs::write(b0.join("power_now"), "5000000\n").unwrap();
+
+        // BAT1: 72 Wh full, 20% charged (14.4 Wh now) -> combined 38.4 / 96.0 = 40%
+        fs::write(b1.join("type"), "Battery\n").unwrap();
+        fs::write(b1.join("status"), "Discharging\n").unwrap();
+        fs::write(b1.join("capacity"), "20\n").unwrap();
+        fs::write(b1.join("energy_full"), "72000000\n").unwrap();
+        fs::write(b1.join("energy_now"), "14400000\n").unwrap();
+        fs::write(b1.join("energy_full_design"), "72000000\n").unwrap();
+        fs::write(b1.join("power_now"), "5000000\n").unwrap();
+
+        fs::write(bl.join("bl_power"), "1\n").unwrap();
+        fs::write(boot_dir.join("boot_id"), "fake-boot-123\n").unwrap();
+
+        let snap = read_battery_snapshot_with_paths(&Paths::from_root(&root)).unwrap();
+        let _ = fs::remove_dir_all(&root);
+
+        assert_eq!(snap.capacity_int, 40);
+        assert!((snap.capacity_pct - 40.0).abs() < 0.1);
+        assert!(!snap.screen_on);
+        assert_eq!(snap.boot_id, "fake-boot-123");
     }
 }

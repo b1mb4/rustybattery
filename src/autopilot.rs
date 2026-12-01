@@ -1308,7 +1308,50 @@ Waterfox = 12.5
             is_focused: true,
             confidence: Confidence::Modelled,
         }];
-        ap.evaluate_with_actions(&db, &snap, &active_focused_delta, &cfg, &RealSystemActions);
+        struct NoopSystemActions;
+        impl SystemActions for NoopSystemActions {
+            fn detect_focus(&self) -> Focus {
+                let mut set = std::collections::HashSet::new();
+                set.insert("Ghostty".to_string());
+                Focus::Known(set)
+            }
+            fn set_app_frozen(&self, _app_name: &str, _freeze: bool) -> Result<String> {
+                Ok(String::new())
+            }
+            fn check_freeze_guards(&self, _app_name: &str) -> Option<&'static str> {
+                None
+            }
+            fn save_and_switch_powersave(&self, _db: &Database) -> Result<String> {
+                Ok(String::new())
+            }
+            fn restore_saved_power_profile(&self, _db: &Database) -> Option<String> {
+                None
+            }
+            fn dim_and_save_kbd_backlight(&self, _db: &Database) -> bool {
+                false
+            }
+            fn restore_saved_kbd_backlight(&self, _db: &Database) -> bool {
+                false
+            }
+            fn is_lid_closed(&self) -> bool {
+                false
+            }
+            fn should_skip_bluetooth_block(&self) -> bool {
+                true
+            }
+            fn is_bluetooth_unblocked(&self) -> bool {
+                false
+            }
+            fn set_bluetooth_blocked(&self, _block: bool) -> bool {
+                false
+            }
+            fn thaw_owned(&self) -> usize {
+                0
+            }
+            fn trigger_critical_stop(&self, _db: &Database, _snap: &BatterySnapshot) {}
+        }
+
+        ap.evaluate_with_actions(&db, &snap, &active_focused_delta, &cfg, &NoopSystemActions);
         assert!(!ap.unfocused_since.contains_key("ClosedApp"));
     }
 

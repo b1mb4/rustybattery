@@ -719,15 +719,15 @@ pub fn generate_shell_completions(shell: CompletionShell, cmd: &clap::Command) -
             }
             format!(
                 r#"_rustybattery_completions() {{
-    local cur prev cmds
+    local cur sub cmds
     cur="${{COMP_WORDS[COMP_CWORD]}}"
-    prev="${{COMP_WORDS[COMP_CWORD-1]}}"
+    sub="${{COMP_WORDS[1]}}"
     cmds="{}"
     if [[ ${{COMP_CWORD}} -eq 1 ]]; then
         COMPREPLY=( $(compgen -W "${{cmds}}" -- "${{cur}}") )
         return 0
     fi
-    case "${{prev}}" in
+    case "${{sub}}" in
 {cases}    esac
 }}
 complete -F _rustybattery_completions battery rustybattery
@@ -737,14 +737,29 @@ complete -F _rustybattery_completions battery rustybattery
         }
         CompletionShell::Zsh => {
             let mut entries = String::new();
+            let mut flag_cases = String::new();
             for sub in &visible_subs {
+                let name = sub.get_name();
                 let desc = sub
                     .get_about()
                     .map(|a| a.to_string())
                     .unwrap_or_default()
                     .replace('\'', "'\\''")
                     .replace(['\r', '\n'], " ");
-                let _ = writeln!(entries, "        '{}:{}'", sub.get_name(), desc);
+                let _ = writeln!(entries, "        '{name}:{desc}'");
+                let mut opts: Vec<String> = Vec::new();
+                for arg in sub.get_arguments() {
+                    if let Some(long) = arg.get_long() {
+                        opts.push(format!("'--{long}'"));
+                    }
+                }
+                if !opts.is_empty() {
+                    let _ = writeln!(
+                        flag_cases,
+                        "                {name}) _arguments {} ;;",
+                        opts.join(" ")
+                    );
+                }
             }
             format!(
                 r#"#compdef battery rustybattery
@@ -752,7 +767,18 @@ _rustybattery() {{
     local -a commands
     commands=(
 {entries}    )
-    _describe 'command' commands
+    _arguments -C \
+        '1:command:->cmd' \
+        '*::arg:->args'
+    case "$state" in
+        cmd)
+            _describe 'command' commands
+            ;;
+        args)
+            case "$words[1]" in
+{flag_cases}            esac
+            ;;
+    esac
 }}
 compdef _rustybattery battery rustybattery
 "#
