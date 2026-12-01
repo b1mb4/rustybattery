@@ -107,9 +107,9 @@ enum Commands {
         app: String,
     },
 
-    /// Output status bar JSON/text for Waybar, Polybar, or Tmux (with hover tooltip of top draining apps)
+    /// Output status bar JSON/text for Waybar, Polybar, Tmux, GNOME Shell, or Starship
     Statusbar {
-        /// Output format: "waybar" (JSON), "polybar", "tmux", or "plain"
+        /// Output format: "waybar", "json" (stable schema v1), "polybar", "tmux", or "plain"
         #[arg(short, long, default_value = "waybar")]
         format: String,
 
@@ -204,6 +204,25 @@ enum Commands {
         /// Write report atomically to a file instead of stdout
         #[arg(short, long)]
         output: Option<std::path::PathBuf>,
+    },
+
+    /// Compare battery drain & per-app energy across two windows (e.g. today vs yesterday, or --week)
+    Diff {
+        /// Number of days per window to compare (default: 1 = last 24h vs previous 24h)
+        #[arg(short, long, default_value_t = 1)]
+        days: u64,
+
+        /// Shorthand for `--days 7` (compare last 7 days vs previous 7 days)
+        #[arg(long)]
+        week: bool,
+
+        /// Maximum number of top movers to display
+        #[arg(short, long, default_value_t = 12)]
+        top: usize,
+
+        /// Emit machine-readable JSON output
+        #[arg(long)]
+        json: bool,
     },
 
     /// Export battery telemetry as CSV or Prometheus textfile metrics
@@ -887,6 +906,16 @@ pub fn run() -> Result<()> {
         } => {
             let db = Database::open(&default_db_path())?;
             report::print_report(&db, days, format, top, output.as_deref())
+        }
+        Commands::Diff {
+            days,
+            week,
+            top,
+            json,
+        } => {
+            let db = Database::open(&default_db_path())?;
+            let effective_days = if week { 7 } else { days };
+            report::print_diff(&db, effective_days, top, json)
         }
         Commands::Export {
             format,

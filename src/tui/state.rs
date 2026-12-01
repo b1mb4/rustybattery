@@ -1,11 +1,20 @@
 use crate::apps::{AppDeltaUsage, AppEnergyTracker, ChildProcessInfo};
 use crate::autopilot::{
-    get_autopilot_log, is_autopilot_enabled, last_config_error, load_autopilot_config,
-    toggle_app_whitelist, AutopilotConfig, SmartAutopilot,
+    explain_all_apps, get_autopilot_log, is_autopilot_enabled, last_config_error,
+    load_autopilot_config, toggle_app_whitelist, AppAutopilotExplanation, AutopilotConfig,
+    SmartAutopilot,
 };
 use crate::battery::{read_battery_snapshot, BatterySnapshot};
-use crate::db::{AppSummaryRow, BatteryHistoryPoint, Database, PeriodDrainStats};
-use crate::optimize::{set_app_frozen, OptimizationReport, OptimizationTarget};
+use crate::db::{
+    AppSummaryRow, BatteryHealthPoint, BatteryHistoryPoint, Database, PeriodDrainStats,
+    SleepSession,
+};
+use crate::optimize::{
+    inspect_s2idle_status, set_app_frozen, OptimizationReport, OptimizationTarget, S2IdleStatus,
+};
+use crate::report::{
+    compute_battery_wear_projection, read_wakeup_sources, BatteryWearProjection, WakeupSourceEntry,
+};
 use crate::service::{is_daemon_active, is_service_file_installed};
 use crate::statusbar::read_cached_status;
 use anyhow::Result;
@@ -171,6 +180,48 @@ impl PanelVisibility {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActiveView {
+    Apps,
+    Sleep,
+    Health,
+    Autopilot,
+}
+
+impl ActiveView {
+    pub fn all() -> &'static [ActiveView] {
+        &[
+            ActiveView::Apps,
+            ActiveView::Sleep,
+            ActiveView::Health,
+            ActiveView::Autopilot,
+        ]
+    }
+
+    pub fn index(&self) -> usize {
+        match self {
+            ActiveView::Apps => 0,
+            ActiveView::Sleep => 1,
+            ActiveView::Health => 2,
+            ActiveView::Autopilot => 3,
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            ActiveView::Apps => "F1 Apps & Power",
+            ActiveView::Sleep => "F2 Sleep & Wakeups",
+            ActiveView::Health => "F3 Battery Health",
+            ActiveView::Autopilot => "F4 Autopilot & Guards",
+        }
+    }
+
+    pub fn next(&self) -> Self {
+        let all = Self::all();
+        all[(self.index() + 1) % all.len()]
+    }
+}
+
 pub struct AppUi {
     pub db: Database,
     pub tracker: AppEnergyTracker,
@@ -183,6 +234,13 @@ pub struct AppUi {
     pub selected_app_buckets: Vec<(i64, f64, f64)>,
     pub selected_app_procs: Vec<ChildProcessInfo>,
     pub selected_app_freeze_status: Option<String>,
+    pub active_view: ActiveView,
+    pub sleep_sessions: Vec<SleepSession>,
+    pub wakeup_sources: Vec<WakeupSourceEntry>,
+    pub s2idle_status: Option<S2IdleStatus>,
+    pub health_history: Vec<BatteryHealthPoint>,
+    pub wear_projection: Option<BatteryWearProjection>,
+    pub autopilot_explanations: Vec<AppAutopilotExplanation>,
     pub window: TimeWindow,
     pub sort_by: SortColumn,
     pub filter: CategoryFilter,
@@ -238,6 +296,13 @@ impl AppUi {
             selected_app_buckets: Vec::new(),
             selected_app_procs: Vec::new(),
             selected_app_freeze_status: None,
+            active_view: ActiveView::Apps,
+            sleep_sessions: Vec::new(),
+            wakeup_sources: Vec::new(),
+            s2idle_status: None,
+            health_history: Vec::new(),
+            wear_projection: None,
+            autopilot_explanations: Vec::new(),
             window: TimeWindow::SinceCharge,
             sort_by: SortColumn::BatteryPct,
             filter: CategoryFilter::All,
@@ -347,7 +412,39 @@ impl AppUi {
             .get_app_breakdown(self.since_ts, &self.live_deltas)
             .unwrap_or_default();
         self.apply_filter_and_sort();
+        self.refresh_active_view_data();
         Ok(())
+    }
+
+    pub fn set_view(&mut self, view: ActiveView) {
+        self.active_view = view;
+        self.refresh_active_view_data();
+    }
+
+    pub fn cycle_view(&mut self) {
+        self.set_view(self.active_view.next());
+    }
+
+    pub fn refresh_active_view_data(&mut self) {
+        match self.active_view {
+            ActiveView::Apps => {}
+            ActiveView::Sleep => {
+                self.sleep_sessions = self.db.get_sleep_sessions(30);
+                self.wakeup_sources = read_wakeup_sources()
+                    .map(|(_, entries)| entries)
+                    .unwrap_or_default();
+                self.s2idle_status = Some(inspect_s2idle_status());
+            }
+            ActiveView::Health => {
+                self.health_history = self.db.get_health_history(90);
+                self.wear_projection = compute_battery_wear_projection(&self.health_history);
+            }
+            ActiveView::Autopilot => {
+                self.autopilot_explanations =
+                    explain_all_apps(&self.autopilot_config, &self.live_deltas);
+                self.autopilot_logs = get_autopilot_log(&self.db);
+            }
+        }
     }
 
     /// Re-filters and re-sorts `self.raw_apps` in memory without querying SQLite or sysfs.

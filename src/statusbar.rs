@@ -93,6 +93,58 @@ set -g status-right "#(battery statusbar --format tmux) | %H:%M""##
     }
 }
 
+/// Builds a stable, documented JSON payload for GNOME Shell extensions, Starship, Hyprpanel,
+/// AGS, eww, and custom widgets (`battery statusbar --format json`).
+pub fn build_statusbar_json_payload(
+    bat: &BatterySnapshot,
+    apps: &[crate::db::AppSummaryRow],
+    top_n: usize,
+) -> serde_json::Value {
+    let top_apps: Vec<serde_json::Value> = apps
+        .iter()
+        .take(top_n.max(1))
+        .map(|a| {
+            serde_json::json!({
+                "app_name": a.app_name,
+                "category": a.category,
+                "battery_pct": (a.battery_pct * 100.0).round() / 100.0,
+                "energy_wh": (a.energy_wh * 1000.0).round() / 1000.0,
+                "live_power_w": (a.live_power_w * 100.0).round() / 100.0,
+                "live_cpu_pct": (a.live_cpu_pct * 10.0).round() / 10.0,
+                "live_gpu_pct": (a.live_gpu_pct * 10.0).round() / 10.0,
+                "is_frozen": a.is_frozen,
+                "is_focused": a.is_focused,
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "schema_version": 1,
+        "timestamp": bat.timestamp,
+        "device_name": bat.device_name,
+        "capacity_pct": (bat.capacity_pct * 100.0).round() / 100.0,
+        "capacity_int": bat.capacity_int,
+        "status": bat.status.as_str(),
+        "ac_online": bat.ac_online,
+        "power_w": (bat.power_w * 100.0).round() / 100.0,
+        "energy_now_wh": (bat.energy_now_wh * 100.0).round() / 100.0,
+        "energy_full_wh": (bat.energy_full_wh * 100.0).round() / 100.0,
+        "health_pct": (bat.health_pct * 10.0).round() / 10.0,
+        "cycle_count": bat.cycle_count,
+        "charge_limit_pct": bat.charge_limit_pct,
+        "time_remaining_mins": bat.time_remaining_mins,
+        "hardware": {
+            "hwmon_power_w": bat.hardware.hwmon_power_w,
+            "hwmon_power_source": bat.hardware.hwmon_power_source,
+            "gpu_busy_pct": bat.hardware.gpu_busy_pct,
+            "cpu_temp_c": bat.hardware.cpu_temp_c,
+            "gpu_temp_c": bat.hardware.gpu_temp_c,
+            "nvme_temp_c": bat.hardware.nvme_temp_c,
+            "fan_rpm": bat.hardware.fan_rpm,
+        },
+        "top_apps": top_apps,
+    })
+}
+
 pub fn run_statusbar(format: &str, top_n: usize, config_snippet: Option<&str>) -> Result<()> {
     if let Some(cfg) = config_snippet {
         print_statusbar_config(cfg);
@@ -139,6 +191,10 @@ pub fn run_statusbar(format: &str, top_n: usize, config_snippet: Option<&str>) -
     };
 
     match format.to_lowercase().as_str() {
+        "json" => {
+            let payload = build_statusbar_json_payload(&bat, &apps, top_n);
+            println!("{}", serde_json::to_string(&payload)?);
+        }
         "polybar" => {
             let top_app = apps
                 .first()
@@ -592,5 +648,48 @@ mod tests {
         // High GPU spike with no history requires >= 4.0W
         assert!(!is_runaway_background_spike(3.5, 5.0, 50.0, None));
         assert!(is_runaway_background_spike(4.5, 5.0, 50.0, None));
+    }
+
+    #[test]
+    fn statusbar_json_payload_exposes_stable_schema_and_hardware_fields() {
+        let bat = BatterySnapshot {
+            timestamp: 1_760_000_000,
+            device_name: "BAT0".to_string(),
+            manufacturer: "ASUS".to_string(),
+            model_name: "Test".to_string(),
+            technology: "Li-ion".to_string(),
+            capacity_pct: 82.5,
+            capacity_int: 83,
+            status: BatteryStatus::Discharging,
+            power_w: 9.25,
+            energy_now_wh: 50.0,
+            energy_full_wh: 60.6,
+            energy_design_wh: 67.3,
+            health_pct: 90.0,
+            voltage_v: 12.1,
+            cycle_count: 150,
+            ac_online: false,
+            time_remaining_mins: Some(324),
+            screen_on: true,
+            boot_id: "b1".to_string(),
+            suspended_total_secs: 0.0,
+            charge_limit_pct: Some(80),
+            hardware: crate::battery::HardwareTelemetry {
+                hwmon_power_w: Some(5.4),
+                hwmon_power_source: Some("amdgpu:PPT".to_string()),
+                gpu_busy_pct: Some(12),
+                cpu_temp_c: Some(54.0),
+                gpu_temp_c: Some(49.0),
+                nvme_temp_c: Some(36.0),
+                fan_rpm: Some(2400),
+            },
+        };
+        let payload = build_statusbar_json_payload(&bat, &[], 3);
+        assert_eq!(payload["schema_version"], 1);
+        assert_eq!(payload["capacity_int"], 83);
+        assert_eq!(payload["status"], "Discharging");
+        assert_eq!(payload["charge_limit_pct"], 80);
+        assert_eq!(payload["hardware"]["hwmon_power_source"], "amdgpu:PPT");
+        assert_eq!(payload["hardware"]["fan_rpm"], 2400);
     }
 }

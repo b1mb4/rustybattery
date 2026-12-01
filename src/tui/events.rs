@@ -1,5 +1,5 @@
 use super::render::{draw_ui, should_show_charts, should_show_details_panel};
-use super::state::{AppUi, TimeWindow};
+use super::state::{ActiveView, AppUi, TimeWindow};
 use crate::autopilot::{
     config_file_path, load_autopilot_config, save_autopilot_config, set_autopilot_enabled,
 };
@@ -378,8 +378,15 @@ fn run_tui_loop(
 
                     match key.code {
                         KeyCode::Char('q') => return Ok(()),
+                        KeyCode::Char('v') => app.cycle_view(),
+                        KeyCode::F(1) => app.set_view(ActiveView::Apps),
+                        KeyCode::F(2) => app.set_view(ActiveView::Sleep),
+                        KeyCode::F(3) => app.set_view(ActiveView::Health),
+                        KeyCode::F(4) => app.set_view(ActiveView::Autopilot),
                         KeyCode::Esc => {
-                            if !app.search_query.is_empty() {
+                            if app.active_view != ActiveView::Apps {
+                                app.set_view(ActiveView::Apps);
+                            } else if !app.search_query.is_empty() {
                                 app.search_query.clear();
                                 app.apply_filter_and_sort();
                             } else {

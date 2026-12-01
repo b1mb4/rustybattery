@@ -2,6 +2,7 @@ mod events;
 mod modals;
 mod render;
 mod state;
+mod views;
 
 pub use events::run_tui;
 pub use state::*;
@@ -53,5 +54,15 @@ mod tests {
         assert!(pts[2].1 > 0.5 && pts[2].1 < 1.0, "sleep draw should be ~0.76 W, got {}", pts[2].1);
         assert!((pts[2].1 - pts[3].1).abs() < 1e-6);
         assert!((pts[4].1 - 10.2).abs() < 1e-6);
+    }
+
+    #[test]
+    fn active_view_cycles_all_four_views() {
+        let v = ActiveView::Apps;
+        assert_eq!(v.next(), ActiveView::Sleep);
+        assert_eq!(v.next().next(), ActiveView::Health);
+        assert_eq!(v.next().next().next(), ActiveView::Autopilot);
+        assert_eq!(v.next().next().next().next(), ActiveView::Apps);
+        assert_eq!(ActiveView::all().len(), 4);
     }
 }

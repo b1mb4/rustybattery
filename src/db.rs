@@ -310,7 +310,7 @@ impl Database {
             .conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap_or(0);
-        if user_ver >= 5 {
+        if user_ver >= 6 {
             self.exec(
                 "PRAGMA journal_mode=WAL;
                  PRAGMA synchronous=NORMAL;
@@ -362,6 +362,11 @@ impl Database {
              );
              CREATE INDEX IF NOT EXISTS idx_app_usage_ts ON app_usage_buckets(bucket_ts);
              CREATE INDEX IF NOT EXISTS idx_app_usage_name_ts ON app_usage_buckets(app_name, bucket_ts);
+             CREATE TABLE IF NOT EXISTS app_lifetime_counters (
+                 app_name TEXT PRIMARY KEY,
+                 category TEXT NOT NULL,
+                 energy_wh_total REAL NOT NULL DEFAULT 0.0
+             );
              CREATE TABLE IF NOT EXISTS sleep_sessions (
                  start_ts INTEGER PRIMARY KEY,
                  end_ts INTEGER NOT NULL,
@@ -436,6 +441,20 @@ impl Database {
         if user_ver < 5 {
             let _ = self.deduplicate_sleep_sessions();
             let _ = self.conn.execute_batch("PRAGMA user_version = 5;");
+        }
+        if user_ver < 6 {
+            let _ = self.conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS app_lifetime_counters (
+                     app_name TEXT PRIMARY KEY,
+                     category TEXT NOT NULL,
+                     energy_wh_total REAL NOT NULL DEFAULT 0.0
+                 );
+                 INSERT OR IGNORE INTO app_lifetime_counters (app_name, category, energy_wh_total)
+                 SELECT app_name, MAX(category), COALESCE(SUM(energy_wh), 0.0)
+                 FROM app_usage_buckets
+                 GROUP BY app_name;
+                 PRAGMA user_version = 6;",
+            );
         }
         Ok(())
     }
@@ -714,6 +733,13 @@ impl Database {
                      ELSE excluded.confidence
                  END;",
         )?;
+        let mut lifetime_stmt = tx.prepare_cached(
+            "INSERT INTO app_lifetime_counters (app_name, category, energy_wh_total)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(app_name) DO UPDATE SET
+                 category = excluded.category,
+                 energy_wh_total = energy_wh_total + excluded.energy_wh_total;",
+        )?;
         for d in deltas {
             if d.cpu_secs <= 0.0 && d.battery_pct <= 0.0 {
                 continue;
@@ -734,6 +760,9 @@ impl Database {
                 d.pids_count as i64,
                 d.confidence.as_str()
             ])?;
+            if d.energy_wh > 0.0 {
+                lifetime_stmt.execute(params![d.app_name, d.category, d.energy_wh])?;
+            }
         }
         Ok(())
     }
@@ -964,6 +993,40 @@ impl Database {
         Ok(stats)
     }
 
+    /// Computes awake/screen-on/sleep drain statistics strictly inside `[start_ts, end_ts)`.
+    pub fn get_period_drain_stats_range(
+        &self,
+        start_ts: i64,
+        end_ts: i64,
+    ) -> Result<PeriodDrainStats> {
+        if end_ts <= start_ts {
+            return Ok(PeriodDrainStats::default());
+        }
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT s.timestamp, s.capacity_pct, s.status, s.energy_now_wh, s.screen_on,
+                    COALESCE(NULLIF(s.boot_id, ''), b.boot_id, ''), s.suspended_secs
+             FROM battery_samples s
+             LEFT JOIN boots b ON b.id = s.boot_ref
+             WHERE s.timestamp >= ?1 AND s.timestamp < ?2
+             ORDER BY s.timestamp ASC",
+        )?;
+        let rows: Vec<DrainRow> = stmt
+            .query_map(params![start_ts, end_ts], |r| {
+                Ok(DrainRow {
+                    ts: r.get(0)?,
+                    pct: r.get(1)?,
+                    status: r.get(2)?,
+                    wh: r.get(3)?,
+                    screen_on: r.get::<_, i64>(4)? != 0,
+                    boot_id: r.get(5)?,
+                    suspended: r.get(6)?,
+                })
+            })?
+            .filter_map(|r| r.ok())
+            .collect();
+        Ok(analyze_drain_rows(&rows))
+    }
+
     /// Records a sleep session atomically, deduplicating against any existing session within ±65s
     /// on both `start_ts` and `end_ts` (covering up to the max 60s daemon interval so the
     /// `PrepareForSleep` listener and the daemon tick loop never create duplicate rows).
@@ -1146,6 +1209,69 @@ impl Database {
         Ok(rows)
     }
 
+    /// Aggregates per-app battery/energy usage strictly inside `[start_ts, end_ts)` for `battery diff`.
+    pub fn get_app_breakdown_range(
+        &self,
+        start_ts: i64,
+        end_ts: i64,
+    ) -> Result<Vec<AppSummaryRow>> {
+        if end_ts <= start_ts {
+            return Ok(Vec::new());
+        }
+        let start_bucket = (start_ts / 300) * 300;
+        let end_bucket = (end_ts / 300) * 300;
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT app_name, MAX(category), MAX(unit_hint),
+                    SUM(battery_pct), SUM(focused_battery_pct), SUM(focused_secs),
+                    SUM(energy_wh), SUM(cpu_secs), SUM(active_secs),
+                    MAX(peak_power_w), AVG(memory_mb), MAX(pids_count),
+                    CASE
+                        WHEN SUM(CASE WHEN confidence = 'estimated' THEN 1 ELSE 0 END) > 0 THEN 'estimated'
+                        WHEN SUM(CASE WHEN confidence = 'modelled' THEN 1 ELSE 0 END) > 0 THEN 'modelled'
+                        ELSE COALESCE(MAX(confidence), 'modelled')
+                    END
+             FROM app_usage_buckets
+             WHERE bucket_ts >= ?1 AND bucket_ts < ?2
+             GROUP BY app_name
+             ORDER BY SUM(energy_wh) DESC",
+        )?;
+        let mut rows: Vec<AppSummaryRow> = stmt
+            .query_map(params![start_bucket, end_bucket], |r| {
+                let conf_str: String = r.get(12)?;
+                Ok(AppSummaryRow {
+                    app_name: r.get(0)?,
+                    category: r.get(1)?,
+                    unit_hint: r.get(2)?,
+                    battery_pct: r.get(3)?,
+                    focused_battery_pct: r.get(4)?,
+                    focused_secs: r.get(5)?,
+                    share_of_drain_pct: 0.0,
+                    energy_wh: r.get(6)?,
+                    cpu_secs: r.get(7)?,
+                    active_secs: r.get(8)?,
+                    peak_power_w: r.get(9)?,
+                    live_power_w: 0.0,
+                    live_cpu_pct: 0.0,
+                    live_gpu_pct: 0.0,
+                    io_mb_per_s: 0.0,
+                    memory_mb: r.get(10)?,
+                    pids_count: r.get::<_, i64>(11)? as u32,
+                    is_frozen: false,
+                    is_focused: false,
+                    confidence: Confidence::from_str_lossy(&conf_str),
+                })
+            })?
+            .filter_map(|r| r.ok())
+            .collect();
+        let total_batt_pct: f64 = rows.iter().map(|r| r.battery_pct).sum();
+        if total_batt_pct > 0.0 {
+            for r in &mut rows {
+                r.share_of_drain_pct = (r.battery_pct / total_batt_pct) * 100.0;
+            }
+        }
+        Ok(rows)
+    }
+
     /// Returns 5-minute bucket series `(bucket_ts, battery_pct, energy_wh)` for a specific app
     pub fn get_app_buckets(&self, app_name: &str, since_ts: i64) -> Vec<(i64, f64, f64)> {
         let bucket_cutoff = (since_ts / 300) * 300;
@@ -1256,13 +1382,14 @@ impl Database {
         Ok(report)
     }
 
-    /// Monotonic cumulative energy (Wh) per application across all retained buckets (used for Prometheus counter `N-10`).
+    /// Strictly monotonic lifetime cumulative energy (Wh) per application (never decreases on prune;
+    /// backs the Prometheus `rustybattery_app_energy_wh_total` counter).
     pub fn get_cumulative_app_energy(&self, top: usize) -> Vec<(String, String, f64)> {
         let Ok(mut stmt) = self.conn.prepare(
-            "SELECT app_name, MAX(category), SUM(energy_wh)
-             FROM app_usage_buckets
-             GROUP BY app_name
-             ORDER BY SUM(energy_wh) DESC
+            "SELECT app_name, category, energy_wh_total
+             FROM app_lifetime_counters
+             WHERE energy_wh_total > 0.0
+             ORDER BY energy_wh_total DESC
              LIMIT ?1",
         ) else {
             return Vec::new();
@@ -1781,5 +1908,56 @@ mod tests {
                 minute_start + 3640
             ]
         );
+    }
+
+    #[test]
+    fn lifetime_counter_is_monotonic_across_prune_and_range_queries_isolate_windows() {
+        let db = Database::open_in_memory().unwrap();
+        let now = 1_760_000_000_i64;
+        let old_bucket = ((now - 100 * 86_400) / 300) * 300;
+        let prev_bucket = ((now - 36 * 3600) / 300) * 300;
+        let curr_bucket = ((now - 2 * 3600) / 300) * 300;
+        let mk_delta = |name: &str, wh: f64| AppDeltaUsage {
+            app_name: name.to_string(),
+            category: "Browser".to_string(),
+            unit_hint: "app.scope".to_string(),
+            battery_pct: wh / 0.6,
+            focused_battery_pct: wh / 0.6,
+            energy_wh: wh,
+            cpu_secs: 2.0,
+            active_secs: 10.0,
+            focused_secs: 10.0,
+            live_power_w: 3.0,
+            live_cpu_pct: 15.0,
+            live_gpu_pct: 0.0,
+            io_mb_per_s: 0.0,
+            memory_mb: 300.0,
+            pids_count: 2,
+            is_frozen: false,
+            is_focused: true,
+            confidence: Confidence::Modelled,
+        };
+
+        db.record_app_deltas_at(old_bucket, &[mk_delta("Waterfox", 1.5)])
+            .unwrap();
+        db.record_app_deltas_at(prev_bucket, &[mk_delta("Waterfox", 2.0)])
+            .unwrap();
+        db.record_app_deltas_at(curr_bucket, &[mk_delta("Waterfox", 3.5)])
+            .unwrap();
+
+        // Prune deletes the 100d-old bucket, but lifetime counter MUST stay monotonic at 7.0 Wh!
+        let pr = db.prune_with_retention(now, 30).unwrap();
+        assert_eq!(pr.deleted_app_rows, 1);
+        let cum = db.get_cumulative_app_energy(10);
+        assert_eq!(cum.len(), 1);
+        assert!((cum[0].2 - 7.0).abs() < 1e-6);
+
+        // Range queries strictly isolate prev 24h vs current 24h
+        let prev_rows = db
+            .get_app_breakdown_range(now - 48 * 3600, now - 24 * 3600)
+            .unwrap();
+        let curr_rows = db.get_app_breakdown_range(now - 24 * 3600, now).unwrap();
+        assert!((prev_rows[0].energy_wh - 2.0).abs() < 1e-6);
+        assert!((curr_rows[0].energy_wh - 3.5).abs() < 1e-6);
     }
 }

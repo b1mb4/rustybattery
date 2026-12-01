@@ -2,22 +2,27 @@
 
 ## 📋 Patch Notes
 
-### **Version 0.14.1** *(Latest)*
-- **🔒 Security, Safe-Mode & Concurrency Hardening:**
-  - Exported files (`report`, `export`, `record-trace`) now stay `0600` without changing permissions on existing parent folders like `/tmp` or `~/Downloads`.
-  - Validated `--hibernate-delay` in `battery sleep --setup-script`, prevented hibernate swapfile creation on removable USB drives, and required `--yes` for non-interactive `battery optimize`.
-  - Broken `config.toml` files now strictly fall back to safe mode (`enabled = false`, `auto_freeze_enabled = false`), and state/config writes now use file locking (`flock`) with unique temp files.
-  - Added core desktop/terminal protections to `battery stop`, honored `stop_grace_secs` during batch optimization, and fixed `battery resume --force-all` thaw counts.
-- **⚡ Power Profiles, Keyboard Backlight & Calibration:**
-  - Keyboard backlight dimming/restoring now uses unprivileged UPower D-Bus (`gdbus`) with sysfs fallback, and saved profile/backlight state is only cleared after restoration succeeds.
-  - Fixed laptops getting stuck in `power-saver` after plugging into AC, deduplicated lid-close and sleep hooks, and properly restored profiles on wake.
-  - Improved `battery calibrate` to handle TDP-limited multi-core laptops without under-attributing everyday apps, and smoothed the RAPL low-CPU transition.
-- **🗄️ Database & TUI Reliability:**
-  - Fixed SQLite `incremental_vacuum` and added `WAL` truncation on prune, cut redundant 5-second metadata writes, prevented idle sleep-monitor connections from holding WAL files open, and preserved worst-case confidence on live overlays.
-  - Added safe terminal cleanup on startup errors, moved TUI `[x] Stop` off the UI thread to prevent freezes, excluded charging power from `Avg:` Watts, fixed config error banners not resurfacing, and fixed tab mouse click targets.
+### **Version 0.15.0** *(Latest)*
+- **🔋 Hardware Sensors, GPU/IO Tracking & Process Drill-Down:**
+  - Added unprivileged `hwmon`/`drm` telemetry (APU/GPU power, CPU/GPU/NVMe temperatures, fan RPM, and GPU load) for hardware-backed power attribution without root RAPL access.
+  - Added per-app GPU and disk I/O attribution, `battery summary --expand <app>` + TUI top-process drill-down, `session-*.scope` tracking, and cleaner GNOME session helper grouping.
+- **🤖 Smart Autopilot 2.0 & Battery Longevity:**
+  - Fixed GNOME and `systemd-inhibit` freeze guards to match per app instead of blocking all apps globally, using a shared 15s snapshot cache.
+  - Added `battery autopilot explain`, Smart Saver status in the TUI App Inspector, runaway background drain spike alerts, battery wear projection (`%/month` & ETA to 80%), and `asusctl` fallback for `charge-limit --set`.
+- **🖥️ Multi-View TUI, `battery diff` & Exports:**
+  - Added multi-view TUI switching (`v` / `F1`–`F4`) for **Apps**, **Sleep & Wakeups**, **Battery Health**, and **Autopilot & Guards**.
+  - Added `battery diff` (`--week`, `--days`, `--json`) to compare drain and top app changes between two time windows.
+  - Added `battery statusbar --format json`, hardware Prometheus gauges, and strictly monotonic `rustybattery_app_energy_wh_total` counters across DB prunes.
+- **⚡ Daemon Efficiency & Reliability:**
+  - Batched daemon SQLite writes every 30s, capped WAL size at 1 MB with hourly checkpoints, slowed polling when idle on AC or screen-off, and added a `systemd-inhibit --mode=delay` lock so pre-sleep hooks finish before suspend.
+  - Fixed RAPL MMIO double-counting and counter wrap-around, weighted dual-battery percentage by energy, preserved status/sleep boundaries during `>7d` downsampling, improved shell completions, and modularized the codebase.
 
 <details>
-<summary><b>Previous Releases (v0.1.0 – v0.14.0)</b></summary>
+<summary><b>Previous Releases (v0.1.0 – v0.14.1)</b></summary>
+
+- **Version 0.14.1:**
+  - Restricted exported files to `0600` without touching parent folder permissions, validated `--hibernate-delay`, guarded swapfile creation against removable USB drives, required `--yes` for non-interactive `battery optimize`, hardened `config.toml` safe-mode fallback + `flock` atomic writes, and added core desktop/terminal protection in `battery stop`.
+  - Switched keyboard backlight control to unprivileged UPower D-Bus (`gdbus`), fixed AC power-profile restoration and sleep/lid deduplication, improved TDP-limited multi-core calibration, fixed SQLite `incremental_vacuum` + WAL truncation, and made TUI `[x] Stop` non-blocking.
 
 - **Version 0.14.0:**
   - Clearer confidence labels showing whether app power is hardware-backed, modelled, or estimated, along with multi-package CPU energy support, idle power floor calibration, tighter idle bounds, and live telemetry trace recording/replay.

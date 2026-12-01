@@ -2,7 +2,8 @@ use super::modals::{
     draw_app_details_modal, draw_app_inspector, draw_autopilot_modal, draw_confirm_stop_modal,
     draw_optimizer_modal,
 };
-use super::state::{AppUi, PanelVisibility, TimeWindow};
+use super::state::{ActiveView, AppUi, PanelVisibility, TimeWindow};
+use super::views::{draw_autopilot_view, draw_health_view, draw_sleep_view, draw_view_bar};
 use crate::autopilot::is_app_whitelisted;
 use crate::battery::BatteryStatus;
 use crate::db::BatteryHistoryPoint;
@@ -46,39 +47,60 @@ pub(super) fn draw_ui(f: &mut Frame, app: &mut AppUi) {
     };
     let footer_height = if size.height < 16 { 1 } else { 2 };
 
-    let constraints = if show_charts {
-        let chart_h = if size.height >= 30 { 10 } else { 8 };
-        vec![
-            Constraint::Length(header_height), // Top phone battery header card
-            Constraint::Length(3),             // Time window tabs + KPI strip
-            Constraint::Length(chart_h),       // Battery % & Wattage charts
-            Constraint::Min(7),                // Per-app table (+ optional App inspector)
-            Constraint::Length(footer_height), // Footer keybindings
-        ]
-    } else {
-        vec![
-            Constraint::Length(header_height), // Top phone battery header card
-            Constraint::Length(3),             // Time window tabs + KPI strip
-            Constraint::Min(7),                // Per-app table (+ optional App inspector)
-            Constraint::Length(footer_height), // Footer keybindings
-        ]
-    };
-
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints(constraints)
-        .split(size);
-
-    draw_battery_header(f, app, chunks[0]);
-    draw_tabs_and_kpis(f, app, chunks[1]);
-
-    if show_charts {
-        draw_charts(f, app, chunks[2]);
-        draw_apps_section(f, app, chunks[3], size);
-        draw_footer(f, app, chunks[4], size);
-    } else {
-        draw_apps_section(f, app, chunks[2], size);
+    if app.active_view != ActiveView::Apps {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(header_height),
+                Constraint::Length(3),
+                Constraint::Min(8),
+                Constraint::Length(footer_height),
+            ])
+            .split(size);
+        draw_battery_header(f, app, chunks[0]);
+        draw_view_bar(f, app, chunks[1]);
+        match app.active_view {
+            ActiveView::Sleep => draw_sleep_view(f, app, chunks[2]),
+            ActiveView::Health => draw_health_view(f, app, chunks[2]),
+            ActiveView::Autopilot => draw_autopilot_view(f, app, chunks[2]),
+            ActiveView::Apps => {}
+        }
         draw_footer(f, app, chunks[3], size);
+    } else {
+        let constraints = if show_charts {
+            let chart_h = if size.height >= 30 { 10 } else { 8 };
+            vec![
+                Constraint::Length(header_height), // Top phone battery header card
+                Constraint::Length(3),             // Time window tabs + KPI strip
+                Constraint::Length(chart_h),       // Battery % & Wattage charts
+                Constraint::Min(7),                // Per-app table (+ optional App inspector)
+                Constraint::Length(footer_height), // Footer keybindings
+            ]
+        } else {
+            vec![
+                Constraint::Length(header_height), // Top phone battery header card
+                Constraint::Length(3),             // Time window tabs + KPI strip
+                Constraint::Min(7),                // Per-app table (+ optional App inspector)
+                Constraint::Length(footer_height), // Footer keybindings
+            ]
+        };
+
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints(constraints)
+            .split(size);
+
+        draw_battery_header(f, app, chunks[0]);
+        draw_tabs_and_kpis(f, app, chunks[1]);
+
+        if show_charts {
+            draw_charts(f, app, chunks[2]);
+            draw_apps_section(f, app, chunks[3], size);
+            draw_footer(f, app, chunks[4], size);
+        } else {
+            draw_apps_section(f, app, chunks[2], size);
+            draw_footer(f, app, chunks[3], size);
+        }
     }
 
     if app.details_modal_open {
@@ -1181,6 +1203,13 @@ fn draw_footer(f: &mut Frame, app: &AppUi, area: Rect, total_size: Rect) {
             Span::styled(": Filter  ", Style::default().fg(Color::Gray)),
             Span::styled("c", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
             Span::styled(": Charts  ", Style::default().fg(Color::Gray)),
+            Span::styled(
+                "v/F1-F4",
+                Style::default()
+                    .fg(Color::LightMagenta)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(": Views  ", Style::default().fg(Color::Gray)),
             Span::styled("q", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
             Span::styled(": Quit", Style::default().fg(Color::Gray)),
         ])

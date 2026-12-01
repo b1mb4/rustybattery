@@ -1,8 +1,9 @@
 use crate::battery::{read_battery_snapshot, BatterySnapshot};
-use crate::db::{BatteryHealthPoint, Database, PeriodDrainStats};
+use crate::db::{AppSummaryRow, BatteryHealthPoint, Database, PeriodDrainStats};
 use anyhow::Result;
 use chrono::{Local, TimeZone};
 use serde::Serialize;
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
@@ -528,6 +529,195 @@ pub fn print_report(
     emit_output(output, &out)
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct AppDiffRow {
+    pub app_name: String,
+    pub category: String,
+    pub prev_wh: f64,
+    pub curr_wh: f64,
+    pub delta_wh: f64,
+    pub prev_pct: f64,
+    pub curr_pct: f64,
+    pub delta_pct: f64,
+}
+
+/// Computes per-app energy & battery deltas between two windows (`curr - prev`),
+/// sorted by largest absolute Wh change first so regressions and savings stand out.
+pub fn compute_app_diff_rows(
+    prev: &[AppSummaryRow],
+    curr: &[AppSummaryRow],
+) -> Vec<AppDiffRow> {
+    let mut by_name: HashMap<String, (String, f64, f64, f64, f64)> = HashMap::new();
+    for p in prev {
+        by_name.insert(
+            p.app_name.clone(),
+            (p.category.clone(), p.energy_wh, 0.0, p.battery_pct, 0.0),
+        );
+    }
+    for c in curr {
+        let entry = by_name
+            .entry(c.app_name.clone())
+            .or_insert_with(|| (c.category.clone(), 0.0, 0.0, 0.0, 0.0));
+        entry.0 = c.category.clone();
+        entry.2 += c.energy_wh;
+        entry.4 += c.battery_pct;
+    }
+    let mut rows: Vec<AppDiffRow> = by_name
+        .into_iter()
+        .map(|(app_name, (category, prev_wh, curr_wh, prev_pct, curr_pct))| AppDiffRow {
+            app_name,
+            category,
+            prev_wh,
+            curr_wh,
+            delta_wh: curr_wh - prev_wh,
+            prev_pct,
+            curr_pct,
+            delta_pct: curr_pct - prev_pct,
+        })
+        .filter(|r| r.prev_wh >= 0.01 || r.curr_wh >= 0.01)
+        .collect();
+    rows.sort_by(|a, b| {
+        b.delta_wh
+            .abs()
+            .partial_cmp(&a.delta_wh.abs())
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    rows
+}
+
+fn drain_rate_pct_per_hr(drain: &PeriodDrainStats) -> f64 {
+    if drain.sot_secs >= 60 {
+        drain.sot_drain_pct / (drain.sot_secs as f64 / 3600.0)
+    } else {
+        0.0
+    }
+}
+
+/// Compares the last `days` window against the immediately preceding `days` window (`battery diff`).
+pub fn print_diff(db: &Database, days: u64, top: usize, json: bool) -> Result<()> {
+    let days_i = days.clamp(1, 90) as i64;
+    let span = days_i * 86_400;
+    let now = chrono::Utc::now().timestamp();
+    let curr_start = now - span;
+    let prev_start = now - 2 * span;
+
+    let prev_drain = db
+        .get_period_drain_stats_range(prev_start, curr_start)
+        .unwrap_or_default();
+    let curr_drain = db
+        .get_period_drain_stats_range(curr_start, now)
+        .unwrap_or_default();
+    let prev_apps = db
+        .get_app_breakdown_range(prev_start, curr_start)
+        .unwrap_or_default();
+    let curr_apps = db
+        .get_app_breakdown_range(curr_start, now)
+        .unwrap_or_default();
+
+    let prev_total_wh: f64 = prev_apps.iter().map(|a| a.energy_wh).sum();
+    let curr_total_wh: f64 = curr_apps.iter().map(|a| a.energy_wh).sum();
+    let prev_sot_rate = drain_rate_pct_per_hr(&prev_drain);
+    let curr_sot_rate = drain_rate_pct_per_hr(&curr_drain);
+    let diff_rows = compute_app_diff_rows(&prev_apps, &curr_apps);
+
+    let (curr_label, prev_label) = if days_i == 1 {
+        ("Last 24h".to_string(), "Prev 24h".to_string())
+    } else {
+        (format!("Last {days_i}d"), format!("Prev {days_i}d"))
+    };
+
+    if json {
+        let payload = serde_json::json!({
+            "window_days": days_i,
+            "current_window": {
+                "label": curr_label,
+                "start_ts": curr_start,
+                "end_ts": now,
+                "sot_secs": curr_drain.sot_secs,
+                "sot_drain_pct": curr_drain.sot_drain_pct,
+                "sot_rate_pct_per_hr": curr_sot_rate,
+                "sleep_secs": curr_drain.sleep_secs,
+                "sleep_rate_pct_per_hr": curr_drain.sleep_drain_pct_per_hr,
+                "attributed_wh": curr_total_wh,
+            },
+            "previous_window": {
+                "label": prev_label,
+                "start_ts": prev_start,
+                "end_ts": curr_start,
+                "sot_secs": prev_drain.sot_secs,
+                "sot_drain_pct": prev_drain.sot_drain_pct,
+                "sot_rate_pct_per_hr": prev_sot_rate,
+                "sleep_secs": prev_drain.sleep_secs,
+                "sleep_rate_pct_per_hr": prev_drain.sleep_drain_pct_per_hr,
+                "attributed_wh": prev_total_wh,
+            },
+            "deltas": {
+                "sot_secs": curr_drain.sot_secs - prev_drain.sot_secs,
+                "sot_rate_pct_per_hr": curr_sot_rate - prev_sot_rate,
+                "sleep_rate_pct_per_hr": curr_drain.sleep_drain_pct_per_hr - prev_drain.sleep_drain_pct_per_hr,
+                "attributed_wh": curr_total_wh - prev_total_wh,
+            },
+            "top_movers": diff_rows.into_iter().take(top.max(1)).collect::<Vec<_>>(),
+        });
+        println!("{}", serde_json::to_string_pretty(&payload)?);
+        return Ok(());
+    }
+
+    let fmt_hm = |secs: i64| format!("{}h {:02}m", secs / 3600, (secs % 3600) / 60);
+    println!("📊 RustyBattery — Usage Diff ({curr_label} vs {prev_label})");
+    println!("──────────────────────────────────────────────────────────────────────────────");
+    println!(
+        "  Screen-On Time:     {} vs {} ({:+.1}m)",
+        fmt_hm(curr_drain.sot_secs),
+        fmt_hm(prev_drain.sot_secs),
+        (curr_drain.sot_secs - prev_drain.sot_secs) as f64 / 60.0
+    );
+    println!(
+        "  Active Drain Rate:  {:.1}%/hr vs {:.1}%/hr ({:+.1}%/hr)",
+        curr_sot_rate,
+        prev_sot_rate,
+        curr_sot_rate - prev_sot_rate
+    );
+    println!(
+        "  Sleep Drain Rate:   {:.2}%/hr vs {:.2}%/hr ({:+.2}%/hr)",
+        curr_drain.sleep_drain_pct_per_hr,
+        prev_drain.sleep_drain_pct_per_hr,
+        curr_drain.sleep_drain_pct_per_hr - prev_drain.sleep_drain_pct_per_hr
+    );
+    println!(
+        "  Attributed Energy:  {:.2} Wh vs {:.2} Wh ({:+.2} Wh)",
+        curr_total_wh,
+        prev_total_wh,
+        curr_total_wh - prev_total_wh
+    );
+    println!();
+    if diff_rows.is_empty() {
+        println!("  (Not enough per-app history in either window yet.)");
+        return Ok(());
+    }
+    println!(
+        "  {:<24} {:<13} {:>9} {:>9} {:>10} {:>8}",
+        "Application", "Category", prev_label, curr_label, "Delta Wh", "Delta %"
+    );
+    println!("  ────────────────────────────────────────────────────────────────────────────");
+    for r in diff_rows.into_iter().take(top.max(1)) {
+        let name: String = r.app_name.chars().take(24).collect();
+        let cat: String = r.category.chars().take(13).collect();
+        let trend = if r.delta_wh > 0.05 {
+            "▲"
+        } else if r.delta_wh < -0.05 {
+            "▼"
+        } else {
+            "·"
+        };
+        println!(
+            "  {:<24} {:<13} {:>7.2}Wh {:>7.2}Wh {:>+8.2}Wh {:>+6.1}% {trend}",
+            name, cat, r.prev_wh, r.curr_wh, r.delta_wh, r.delta_pct
+        );
+    }
+    Ok(())
+}
+
 pub fn print_export(
     db: &Database,
     format: ExportFormat,
@@ -616,6 +806,48 @@ pub fn print_export(
             "rustybattery_sleep_drain_percent_per_hour {:.3}",
             drain.sleep_drain_pct_per_hr
         )?;
+        if let Some(hw_w) = bat.hardware.hwmon_power_w {
+            let src = escape_prometheus_label(
+                bat.hardware
+                    .hwmon_power_source
+                    .as_deref()
+                    .unwrap_or("hwmon"),
+            );
+            writeln!(
+                out,
+                "# HELP rustybattery_hardware_power_watts Hardware-measured APU/SoC/GPU power in Watts from hwmon."
+            )?;
+            writeln!(out, "# TYPE rustybattery_hardware_power_watts gauge")?;
+            writeln!(
+                out,
+                "rustybattery_hardware_power_watts{{source=\"{src}\"}} {:.3}",
+                hw_w
+            )?;
+        }
+        if let Some(gpu_pct) = bat.hardware.gpu_busy_pct {
+            writeln!(
+                out,
+                "# HELP rustybattery_gpu_busy_percent Current GPU busy utilization percentage."
+            )?;
+            writeln!(out, "# TYPE rustybattery_gpu_busy_percent gauge")?;
+            writeln!(out, "rustybattery_gpu_busy_percent {gpu_pct}")?;
+        }
+        if let Some(cpu_c) = bat.hardware.cpu_temp_c {
+            writeln!(
+                out,
+                "# HELP rustybattery_cpu_temp_celsius Current CPU package temperature in Celsius."
+            )?;
+            writeln!(out, "# TYPE rustybattery_cpu_temp_celsius gauge")?;
+            writeln!(out, "rustybattery_cpu_temp_celsius {:.1}", cpu_c)?;
+        }
+        if let Some(rpm) = bat.hardware.fan_rpm {
+            writeln!(
+                out,
+                "# HELP rustybattery_fan_rpm Current cooling fan speed in RPM."
+            )?;
+            writeln!(out, "# TYPE rustybattery_fan_rpm gauge")?;
+            writeln!(out, "rustybattery_fan_rpm {rpm}")?;
+        }
         writeln!(
             out,
             "# HELP rustybattery_app_energy_wh Per-application attributed energy in Watt-hours over the requested window."
@@ -977,5 +1209,49 @@ mod tests {
 
         // Fewer than 3 samples returns None
         assert!(compute_battery_wear_projection(&pts[..2]).is_none());
+    }
+
+    #[test]
+    fn compute_app_diff_rows_ranks_regressions_and_savings() {
+        let mk = |name: &str, cat: &str, wh: f64, pct: f64| AppSummaryRow {
+            app_name: name.to_string(),
+            category: cat.to_string(),
+            unit_hint: "app.scope".to_string(),
+            battery_pct: pct,
+            focused_battery_pct: pct,
+            focused_secs: 60.0,
+            share_of_drain_pct: 10.0,
+            energy_wh: wh,
+            cpu_secs: 10.0,
+            active_secs: 60.0,
+            peak_power_w: 5.0,
+            live_power_w: 0.0,
+            live_cpu_pct: 0.0,
+            live_gpu_pct: 0.0,
+            io_mb_per_s: 0.0,
+            memory_mb: 100.0,
+            pids_count: 1,
+            is_frozen: false,
+            is_focused: false,
+            confidence: crate::apps::Confidence::Modelled,
+        };
+        let prev = [
+            mk("Waterfox", "Browser", 2.0, 3.3),
+            mk("Docker", "Development", 5.0, 8.3),
+        ];
+        let curr = [
+            mk("Waterfox", "Browser", 6.5, 10.8),
+            mk("Docker", "Development", 2.0, 3.3),
+            mk("Ghostty", "Terminal", 1.0, 1.7),
+        ];
+        let diff = compute_app_diff_rows(&prev, &curr);
+        assert_eq!(diff.len(), 3);
+        // Largest absolute delta first: Waterfox (+4.5 Wh), Docker (-3.0 Wh), Ghostty (+1.0 Wh)
+        assert_eq!(diff[0].app_name, "Waterfox");
+        assert!((diff[0].delta_wh - 4.5).abs() < 1e-6);
+        assert_eq!(diff[1].app_name, "Docker");
+        assert!((diff[1].delta_wh - (-3.0)).abs() < 1e-6);
+        assert_eq!(diff[2].app_name, "Ghostty");
+        assert!((diff[2].delta_wh - 1.0).abs() < 1e-6);
     }
 }
