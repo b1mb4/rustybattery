@@ -579,6 +579,15 @@ pub fn normalize_cgroup_unit_with_rules(
     {
         return Some(("System Core & Logging".to_string(), "System".to_string()));
     }
+    if has_token(&tokens, "gdm")
+        || has_token(&tokens, "gdm3")
+        || lower.starts_with("gdm-")
+        || has_token(&tokens, "sddm")
+        || has_token(&tokens, "lightdm")
+        || has_token(&tokens, "greetd")
+    {
+        return Some(("Display Manager".to_string(), "System".to_string()));
+    }
     if lower.contains("polkit")
         || lower.contains("accounts-daemon")
         || lower.contains("sssd")

@@ -164,12 +164,21 @@ pub fn estimate_display_power_w_in(paths: &Paths, screen_on: bool) -> f64 {
     };
     for entry in entries.flatten() {
         let p = entry.path();
-        let cur = read_trimmed(&p.join("brightness")).and_then(|s| s.parse::<f64>().ok());
+        let cur = read_trimmed(&p.join("actual_brightness"))
+            .and_then(|s| s.parse::<f64>().ok())
+            .or_else(|| read_trimmed(&p.join("brightness")).and_then(|s| s.parse::<f64>().ok()));
         let max = read_trimmed(&p.join("max_brightness")).and_then(|s| s.parse::<f64>().ok());
         if let (Some(cur), Some(max)) = (cur, max) {
             if max > 0.0 {
                 let ratio = (cur / max).clamp(0.0, 1.0);
-                return min_w + (max_w - min_w) * ratio;
+                let is_non_linear = read_trimmed(&p.join("scale"))
+                    .is_some_and(|s| s.eq_ignore_ascii_case("non-linear"));
+                let linear_ratio = if is_non_linear {
+                    ratio.powf(2.2)
+                } else {
+                    ratio
+                };
+                return min_w + (max_w - min_w) * linear_ratio;
             }
         }
     }
@@ -412,39 +421,103 @@ pub fn read_hardware_telemetry() -> HardwareTelemetry {
     read_hardware_telemetry_in(&Paths::real())
 }
 
+fn is_internal_drm_connector(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.contains("-edp-") || lower.contains("-lvds-") || lower.contains("-dsi-")
+}
+
+fn backlight_reports_zero_actual(paths: &Paths) -> bool {
+    let Ok(entries) = fs::read_dir(paths.backlight()) else {
+        return false;
+    };
+    let mut saw_actual = false;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let max = read_u64(&p.join("max_brightness")).unwrap_or(0);
+        if max == 0 {
+            continue;
+        }
+        if let Some(actual) = read_u64(&p.join("actual_brightness")) {
+            saw_actual = true;
+            if actual > 0 {
+                return false;
+            }
+        }
+    }
+    saw_actual
+}
+
 pub fn is_screen_on_in(paths: &Paths) -> bool {
+    // 1. Inspect connected DRM/KMS connectors first: Wayland compositors blank via KMS DPMS
+    // while leaving `backlight/*/bl_power` at `"0"`.
+    if let Ok(entries) = fs::read_dir(paths.drm()) {
+        let mut saw_connected_with_state = false;
+        let mut any_connected_on = false;
+        let mut any_external_on = false;
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if !name.starts_with("card") || !name.contains('-') || name.contains("Writeback") {
+                continue;
+            }
+            let p = entry.path();
+            let Some(status) = read_trimmed(&p.join("status")) else {
+                continue;
+            };
+            if !status.eq_ignore_ascii_case("connected") {
+                continue;
+            }
+            let dpms = read_trimmed(&p.join("dpms"));
+            let enabled = read_trimmed(&p.join("enabled"));
+            if dpms.is_none() && enabled.is_none() {
+                continue;
+            }
+            saw_connected_with_state = true;
+            let dpms_off = dpms
+                .as_deref()
+                .is_some_and(|v| v.eq_ignore_ascii_case("off"));
+            let is_disabled = enabled
+                .as_deref()
+                .is_some_and(|v| v.eq_ignore_ascii_case("disabled"));
+            if !dpms_off && !is_disabled {
+                any_connected_on = true;
+                if !is_internal_drm_connector(&name) {
+                    any_external_on = true;
+                }
+            }
+        }
+        if saw_connected_with_state {
+            if !any_connected_on {
+                return false;
+            }
+            if any_external_on {
+                return true;
+            }
+            return !backlight_reports_zero_actual(paths);
+        }
+    }
+
+    // 2. Fallback to sysfs backlight `actual_brightness` / `bl_power` when no connected DRM
+    // connector exposes `dpms`/`enabled`.
     if let Ok(entries) = fs::read_dir(paths.backlight()) {
         let mut saw_bl = false;
         for entry in entries.flatten() {
-            let bl_power = entry.path().join("bl_power");
-            if let Some(val) = read_trimmed(&bl_power) {
+            let p = entry.path();
+            let max_bl = read_u64(&p.join("max_brightness")).unwrap_or(0);
+            let actual_bl = read_u64(&p.join("actual_brightness"));
+            if max_bl > 0 && actual_bl == Some(0) {
+                saw_bl = true;
+                continue;
+            }
+            if let Some(val) = read_trimmed(&p.join("bl_power")) {
                 saw_bl = true;
                 if val == "0" {
                     return true;
                 }
+            } else if max_bl > 0 && actual_bl.is_some_and(|v| v > 0) {
+                return true;
             }
         }
         if saw_bl {
-            return false;
-        }
-    }
-
-    if let Ok(entries) = fs::read_dir(paths.drm()) {
-        let mut saw_dpms = false;
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().to_string();
-            if name.contains("Writeback") {
-                continue;
-            }
-            let dpms_path = entry.path().join("dpms");
-            if let Some(val) = read_trimmed(&dpms_path) {
-                saw_dpms = true;
-                if val.eq_ignore_ascii_case("on") {
-                    return true;
-                }
-            }
-        }
-        if saw_dpms {
             return false;
         }
     }
@@ -978,5 +1051,135 @@ mod tests {
         assert!((snap.capacity_pct - 40.0).abs() < 0.1);
         assert!(!snap.screen_on);
         assert_eq!(snap.boot_id, "fake-boot-123");
+    }
+
+    #[test]
+    fn screen_state_kms_dpms_off_overrides_bl_power_zero() {
+        let uniq = format!(
+            "rb_kms_dpms_{}_{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        );
+        let root = std::env::temp_dir().join(uniq);
+        let edp = root.join("sys/class/drm/card1-eDP-1");
+        let wb = root.join("sys/class/drm/card1-Writeback-1");
+        let bl = root.join("sys/class/backlight/amdgpu_bl1");
+        for d in [&edp, &wb, &bl] {
+            fs::create_dir_all(d).unwrap();
+        }
+
+        // Writeback connector reports dpms=On and must be ignored
+        fs::write(wb.join("status"), "connected\n").unwrap();
+        fs::write(wb.join("dpms"), "On\n").unwrap();
+
+        // Internal panel blanked via Wayland/KMS DPMS while bl_power stays 0
+        fs::write(edp.join("status"), "connected\n").unwrap();
+        fs::write(edp.join("dpms"), "Off\n").unwrap();
+        fs::write(edp.join("enabled"), "enabled\n").unwrap();
+
+        fs::write(bl.join("bl_power"), "0\n").unwrap();
+        fs::write(bl.join("actual_brightness"), "28587\n").unwrap();
+        fs::write(bl.join("max_brightness"), "65535\n").unwrap();
+
+        let paths = Paths::from_root(&root);
+        assert!(!is_screen_on_in(&paths));
+
+        // enabled=disabled also reports screen off even if dpms=On
+        fs::write(edp.join("dpms"), "On\n").unwrap();
+        fs::write(edp.join("enabled"), "disabled\n").unwrap();
+        assert!(!is_screen_on_in(&paths));
+
+        // actual_brightness == 0 with max_brightness > 0 also reports screen off
+        fs::write(edp.join("enabled"), "enabled\n").unwrap();
+        fs::write(bl.join("actual_brightness"), "0\n").unwrap();
+        assert!(!is_screen_on_in(&paths));
+
+        // Active panel with non-zero actual_brightness reports screen on
+        fs::write(bl.join("actual_brightness"), "15000\n").unwrap();
+        assert!(is_screen_on_in(&paths));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn screen_state_clamshell_dual_connector_stays_on_when_external_on() {
+        let uniq = format!(
+            "rb_clamshell_{}_{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        );
+        let root = std::env::temp_dir().join(uniq);
+        let edp = root.join("sys/class/drm/card1-eDP-1");
+        let dp = root.join("sys/class/drm/card1-DP-1");
+        let bl = root.join("sys/class/backlight/amdgpu_bl1");
+        for d in [&edp, &dp, &bl] {
+            fs::create_dir_all(d).unwrap();
+        }
+
+        // Lid closed: internal eDP-1 off and backlight at 0, external DP-1 active
+        fs::write(edp.join("status"), "connected\n").unwrap();
+        fs::write(edp.join("dpms"), "Off\n").unwrap();
+        fs::write(edp.join("enabled"), "disabled\n").unwrap();
+
+        fs::write(dp.join("status"), "connected\n").unwrap();
+        fs::write(dp.join("dpms"), "On\n").unwrap();
+        fs::write(dp.join("enabled"), "enabled\n").unwrap();
+
+        fs::write(bl.join("bl_power"), "4\n").unwrap();
+        fs::write(bl.join("actual_brightness"), "0\n").unwrap();
+        fs::write(bl.join("max_brightness"), "65535\n").unwrap();
+
+        let paths = Paths::from_root(&root);
+        assert!(is_screen_on_in(&paths));
+
+        // When external DP-1 also blanks, screen becomes off
+        fs::write(dp.join("dpms"), "Off\n").unwrap();
+        assert!(!is_screen_on_in(&paths));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn display_power_prefers_actual_brightness_and_applies_nonlinear_gamma() {
+        let uniq = format!(
+            "rb_bl_gamma_{}_{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        );
+        let root_lin = std::env::temp_dir().join(format!("{uniq}_lin"));
+        let root_nl = std::env::temp_dir().join(format!("{uniq}_nl"));
+        let bl_lin = root_lin.join("sys/class/backlight/amdgpu_bl1");
+        let bl_nl = root_nl.join("sys/class/backlight/amdgpu_bl1");
+        fs::create_dir_all(&bl_lin).unwrap();
+        fs::create_dir_all(&bl_nl).unwrap();
+
+        // brightness=1000 (100%) vs actual_brightness=500 (50%) -> must prefer actual_brightness
+        for (dir, scale) in [(&bl_lin, "linear\n"), (&bl_nl, "non-linear\n")] {
+            fs::write(dir.join("brightness"), "1000\n").unwrap();
+            fs::write(dir.join("actual_brightness"), "500\n").unwrap();
+            fs::write(dir.join("max_brightness"), "1000\n").unwrap();
+            fs::write(dir.join("scale"), scale).unwrap();
+        }
+
+        let cfg = crate::autopilot::load_autopilot_config();
+        let min_w = cfg.display_min_w;
+        let max_w = cfg.display_max_w.max(min_w);
+
+        let w_lin = estimate_display_power_w_in(&Paths::from_root(&root_lin), true);
+        let w_nl = estimate_display_power_w_in(&Paths::from_root(&root_nl), true);
+        let _ = fs::remove_dir_all(&root_lin);
+        let _ = fs::remove_dir_all(&root_nl);
+
+        let expected_lin = min_w + (max_w - min_w) * 0.5;
+        let expected_nl = min_w + (max_w - min_w) * 0.5_f64.powf(2.2);
+        assert!(
+            (w_lin - expected_lin).abs() < 1e-6,
+            "expected linear {expected_lin}, got {w_lin}"
+        );
+        assert!(
+            (w_nl - expected_nl).abs() < 1e-6,
+            "expected non-linear {expected_nl}, got {w_nl}"
+        );
+        assert!(w_nl < w_lin);
     }
 }

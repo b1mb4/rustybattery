@@ -38,6 +38,7 @@ pub(super) fn should_show_details_panel(app: &AppUi, size: Rect) -> bool {
 }
 
 pub(super) fn draw_ui(f: &mut Frame, app: &mut AppUi) {
+    app.reset_hit_areas();
     let size = f.area();
     let show_charts = should_show_charts(app, size);
     let header_height = if size.height < 18 || size.width < 72 {
@@ -52,7 +53,7 @@ pub(super) fn draw_ui(f: &mut Frame, app: &mut AppUi) {
             .direction(Direction::Vertical)
             .constraints([
                 Constraint::Length(header_height),
-                Constraint::Length(3),
+                Constraint::Length(1),
                 Constraint::Min(8),
                 Constraint::Length(footer_height),
             ])
@@ -71,6 +72,7 @@ pub(super) fn draw_ui(f: &mut Frame, app: &mut AppUi) {
             let chart_h = if size.height >= 30 { 10 } else { 8 };
             vec![
                 Constraint::Length(header_height), // Top phone battery header card
+                Constraint::Length(1),             // Clickable view switcher strip
                 Constraint::Length(3),             // Time window tabs + KPI strip
                 Constraint::Length(chart_h),       // Battery % & Wattage charts
                 Constraint::Min(7),                // Per-app table (+ optional App inspector)
@@ -79,6 +81,7 @@ pub(super) fn draw_ui(f: &mut Frame, app: &mut AppUi) {
         } else {
             vec![
                 Constraint::Length(header_height), // Top phone battery header card
+                Constraint::Length(1),             // Clickable view switcher strip
                 Constraint::Length(3),             // Time window tabs + KPI strip
                 Constraint::Min(7),                // Per-app table (+ optional App inspector)
                 Constraint::Length(footer_height), // Footer keybindings
@@ -91,15 +94,16 @@ pub(super) fn draw_ui(f: &mut Frame, app: &mut AppUi) {
             .split(size);
 
         draw_battery_header(f, app, chunks[0]);
-        draw_tabs_and_kpis(f, app, chunks[1]);
+        draw_view_bar(f, app, chunks[1]);
+        draw_tabs_and_kpis(f, app, chunks[2]);
 
         if show_charts {
-            draw_charts(f, app, chunks[2]);
+            draw_charts(f, app, chunks[3]);
+            draw_apps_section(f, app, chunks[4], size);
+            draw_footer(f, app, chunks[5], size);
+        } else {
             draw_apps_section(f, app, chunks[3], size);
             draw_footer(f, app, chunks[4], size);
-        } else {
-            draw_apps_section(f, app, chunks[2], size);
-            draw_footer(f, app, chunks[3], size);
         }
     }
 
@@ -424,19 +428,46 @@ fn draw_tabs_and_kpis(f: &mut Frame, app: &mut AppUi, area: Rect) {
     let is_compact = area.width < 115;
     let cols = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints(if is_compact {
-            [Constraint::Percentage(40), Constraint::Percentage(60)]
+        .constraints(if area.width >= 186 {
+            [Constraint::Length(78), Constraint::Min(0)]
+        } else if area.width >= 72 {
+            [Constraint::Length(36), Constraint::Min(0)]
         } else {
-            [Constraint::Percentage(42), Constraint::Percentage(58)]
+            [Constraint::Percentage(50), Constraint::Percentage(50)]
         })
         .split(area);
+    let use_short_tabs = cols[0].width < 78;
     app.tabs_area = cols[0];
     app.filter_area = cols[1];
+    app.time_tab_rects.clear();
+
+    // Compute exact hit-test rects matching Ratatui Tabs default layout (" " + title + " " + "│").
+    if cols[0].width >= 3 {
+        let right_edge = cols[0].x.saturating_add(cols[0].width.saturating_sub(1));
+        let mut cursor_x = cols[0].x.saturating_add(1);
+        for &win in TimeWindow::all() {
+            if cursor_x >= right_edge {
+                break;
+            }
+            let label = if use_short_tabs {
+                win.short_title()
+            } else {
+                win.title()
+            };
+            let tab_w = (label.chars().count() + 2) as u16;
+            let clamped_w = tab_w.min(right_edge.saturating_sub(cursor_x));
+            if clamped_w > 0 {
+                app.time_tab_rects
+                    .push((Rect::new(cursor_x, cols[0].y, clamped_w, cols[0].height), win));
+            }
+            cursor_x = cursor_x.saturating_add(tab_w + 1);
+        }
+    }
 
     let titles: Vec<Line> = TimeWindow::all()
         .iter()
         .map(|w| {
-            Line::from(if is_compact {
+            Line::from(if use_short_tabs {
                 w.short_title()
             } else {
                 w.title()
@@ -454,7 +485,7 @@ fn draw_tabs_and_kpis(f: &mut Frame, app: &mut AppUi, area: Rect) {
             Block::default()
                 .borders(Borders::ALL)
                 .border_style(Style::default().fg(Color::DarkGray))
-                .title(if is_compact {
+                .title(if use_short_tabs {
                     " Range (Tab/1-4) "
                 } else {
                     " Time Range (Tab / 1-4) "
@@ -949,10 +980,13 @@ fn draw_apps_section(f: &mut Frame, app: &mut AppUi, area: Rect, total_size: Rec
 
             let whitelisted = is_app_whitelisted(&app.autopilot_config, &row.app_name);
             let shield = if whitelisted { "🛡 " } else { "" };
+            let spiking = app.is_app_spiking(row);
             let name_display = if row.is_frozen {
                 format!("❄ {shield}{} [FROZEN]", row.app_name)
             } else if row.is_focused {
                 format!("🎯 {shield}{} {}", icon, row.app_name)
+            } else if spiking {
+                format!("🔥 {shield}{} [Spike]", row.app_name)
             } else {
                 format!("{shield}{} {}", icon, row.app_name)
             };
@@ -964,6 +998,10 @@ fn draw_apps_section(f: &mut Frame, app: &mut AppUi, area: Rect, total_size: Rec
             } else if row.is_focused {
                 Style::default()
                     .fg(Color::LightGreen)
+                    .add_modifier(Modifier::BOLD)
+            } else if spiking {
+                Style::default()
+                    .fg(Color::LightRed)
                     .add_modifier(Modifier::BOLD)
             } else if row.pids_count == 0 {
                 Style::default().fg(Color::DarkGray)
@@ -982,7 +1020,11 @@ fn draw_apps_section(f: &mut Frame, app: &mut AppUi, area: Rect, total_size: Rec
             };
 
             let live_w_cell = Cell::from(format!("{:>4.2} W", row.live_power_w)).style(
-                if row.live_power_w >= 2.0 {
+                if spiking {
+                    Style::default()
+                        .fg(Color::LightRed)
+                        .add_modifier(Modifier::BOLD)
+                } else if row.live_power_w >= 2.0 {
                     Style::default().fg(Color::Yellow)
                 } else {
                     Style::default().fg(Color::DarkGray)
@@ -1121,8 +1163,56 @@ fn draw_footer(f: &mut Frame, app: &AppUi, area: Rect, total_size: Rect) {
         }
     }
 
-    let keys = if total_size.width < 85 {
-        Line::from(vec![
+    let keys = match app.active_view {
+        ActiveView::Sleep => Line::from(vec![
+            Span::styled(" ↑/↓/Wheel", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+            Span::styled(": Scroll  ", Style::default().fg(Color::Gray)),
+            Span::styled("←/→/Click", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+            Span::styled(": Switch Pane  ", Style::default().fg(Color::Gray)),
+            Span::styled("o", Style::default().fg(Color::LightYellow).add_modifier(Modifier::BOLD)),
+            Span::styled(": ⚡ Optimize  ", Style::default().fg(Color::White)),
+            Span::styled("a", Style::default().fg(Color::LightGreen).add_modifier(Modifier::BOLD)),
+            Span::styled(": Smart Saver  ", Style::default().fg(Color::Gray)),
+            Span::styled("v/F1-F4", Style::default().fg(Color::LightMagenta).add_modifier(Modifier::BOLD)),
+            Span::styled(": Views  ", Style::default().fg(Color::Gray)),
+            Span::styled("Esc", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+            Span::styled(": Apps  ", Style::default().fg(Color::Gray)),
+            Span::styled("q", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+            Span::styled(": Quit", Style::default().fg(Color::Gray)),
+        ]),
+        ActiveView::Health => Line::from(vec![
+            Span::styled(" ↑/↓/Wheel", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+            Span::styled(": Scroll History  ", Style::default().fg(Color::Gray)),
+            Span::styled("r", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+            Span::styled(": Refresh  ", Style::default().fg(Color::Gray)),
+            Span::styled("v/F1-F4", Style::default().fg(Color::LightMagenta).add_modifier(Modifier::BOLD)),
+            Span::styled(": Views  ", Style::default().fg(Color::Gray)),
+            Span::styled("Esc", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+            Span::styled(": Apps  ", Style::default().fg(Color::Gray)),
+            Span::styled("q", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+            Span::styled(": Quit", Style::default().fg(Color::Gray)),
+        ]),
+        ActiveView::Autopilot => Line::from(vec![
+            Span::styled(" ↑/↓/Wheel", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+            Span::styled(": Select  ", Style::default().fg(Color::Gray)),
+            Span::styled("←/→/Click", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+            Span::styled(": Switch Pane  ", Style::default().fg(Color::Gray)),
+            Span::styled("w", Style::default().fg(Color::LightGreen).add_modifier(Modifier::BOLD)),
+            Span::styled(": Whitelist  ", Style::default().fg(Color::Gray)),
+            Span::styled("z", Style::default().fg(Color::LightCyan).add_modifier(Modifier::BOLD)),
+            Span::styled(": Freeze  ", Style::default().fg(Color::Gray)),
+            Span::styled("a", Style::default().fg(Color::LightGreen).add_modifier(Modifier::BOLD)),
+            Span::styled(": Toggle  ", Style::default().fg(Color::Gray)),
+            Span::styled("A", Style::default().fg(Color::LightGreen).add_modifier(Modifier::BOLD)),
+            Span::styled(": Rules  ", Style::default().fg(Color::Gray)),
+            Span::styled("v/F1-F4", Style::default().fg(Color::LightMagenta).add_modifier(Modifier::BOLD)),
+            Span::styled(": Views  ", Style::default().fg(Color::Gray)),
+            Span::styled("Esc", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+            Span::styled(": Apps  ", Style::default().fg(Color::Gray)),
+            Span::styled("q", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+            Span::styled(": Quit", Style::default().fg(Color::Gray)),
+        ]),
+        ActiveView::Apps if total_size.width < 85 => Line::from(vec![
             Span::styled(" o", Style::default().fg(Color::LightYellow).add_modifier(Modifier::BOLD)),
             Span::styled(":Opt ", Style::default().fg(Color::White)),
             Span::styled("a", Style::default().fg(Color::LightGreen).add_modifier(Modifier::BOLD)),
@@ -1143,9 +1233,8 @@ fn draw_footer(f: &mut Frame, app: &AppUi, area: Rect, total_size: Rect) {
             Span::styled(":Sort ", Style::default().fg(Color::Gray)),
             Span::styled("q", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
             Span::styled(":Quit", Style::default().fg(Color::Gray)),
-        ])
-    } else {
-        Line::from(vec![
+        ]),
+        ActiveView::Apps => Line::from(vec![
             Span::styled(
                 " o",
                 Style::default()
@@ -1212,7 +1301,7 @@ fn draw_footer(f: &mut Frame, app: &AppUi, area: Rect, total_size: Rect) {
             Span::styled(": Views  ", Style::default().fg(Color::Gray)),
             Span::styled("q", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
             Span::styled(": Quit", Style::default().fg(Color::Gray)),
-        ])
+        ]),
     };
 
     f.render_widget(

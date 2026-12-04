@@ -255,11 +255,27 @@ enum Commands {
         top: usize,
     },
 
-    /// Inspect or apply battery charge-limit threshold (`--set 80`) and show targeted udev rule
+    /// Inspect or apply battery charge-limit threshold (`--set 80`, `--temp 100`, `--cancel-temp`, `--setup-udev`)
     ChargeLimit {
         /// Set charge_control_end_threshold percentage (20..=100)
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["temp", "cancel_temp", "setup_udev"])]
         set: Option<u8>,
+
+        /// Temporarily raise charge limit for a one-time top-up (20..=100); daemon auto-restores previous limit
+        #[arg(long, value_name = "PCT", conflicts_with_all = ["set", "cancel_temp", "setup_udev"])]
+        temp: Option<u8>,
+
+        /// Cancel an active temporary top-up and immediately restore the previous charge limit
+        #[arg(long, conflicts_with_all = ["set", "temp", "setup_udev"])]
+        cancel_temp: bool,
+
+        /// Generate an auditable root setup script (~/.local/share/rustybattery/setup-charge-limit.sh) for unprivileged udev access & post-resume persistence
+        #[arg(long, conflicts_with_all = ["set", "temp", "cancel_temp"])]
+        setup_udev: bool,
+
+        /// Default charge limit percentage (20..=100) for `--setup-udev` (default: 80)
+        #[arg(long, value_name = "PCT", default_value_t = 80)]
+        limit: u8,
     },
 
     /// Record live sysfs/RAPL/cgroup snapshots to a JSONL trace file for offline replay
@@ -928,7 +944,25 @@ pub fn run() -> Result<()> {
             report::print_export(&db, format, hours, per_app, top, output.as_deref())
         }
         Commands::Wakeups { top } => report::print_wakeup_report(top),
-        Commands::ChargeLimit { set } => report::run_charge_limit(set),
+        Commands::ChargeLimit {
+            set,
+            temp,
+            cancel_temp,
+            setup_udev,
+            limit,
+        } => {
+            if setup_udev {
+                return report::run_charge_limit_setup_udev(limit);
+            }
+            let db = Database::open(&default_db_path())?;
+            if cancel_temp {
+                report::cancel_charge_limit_temp(&db)
+            } else if let Some(target_pct) = temp {
+                report::run_charge_limit_temp(&db, target_pct)
+            } else {
+                report::run_charge_limit_with_db(Some(&db), set)
+            }
+        }
         Commands::RecordTrace {
             seconds,
             interval,
@@ -1446,6 +1480,12 @@ fn run_doctor() -> Result<()> {
     }
 
     let db = Database::open(&default_db_path())?;
+    if let Some(temp) = report::get_active_temp_charge_limit(&db) {
+        println!(
+            "⚡ Charge Limit Top-Up:  Temporary top-up active: {}% -> will auto-restore to {}%",
+            temp.temp_target_pct, temp.restore_pct
+        );
+    }
     let health_90d = db.get_health_history(90);
     if let Some(wp) = report::compute_battery_wear_projection(&health_90d) {
         let eta = wp
@@ -1799,6 +1839,73 @@ mod tests {
         assert!(
             (baseline - 3.35).abs() < 0.1,
             "expected idle baseline ~3.35 W, got {baseline}"
+        );
+    }
+
+    #[test]
+    fn cli_parses_charge_limit_temp_and_cancel_flags() {
+        let cli_temp = Cli::try_parse_from(["battery", "charge-limit", "--temp", "100"]).unwrap();
+        assert!(matches!(
+            cli_temp.command,
+            Some(Commands::ChargeLimit {
+                set: None,
+                temp: Some(100),
+                cancel_temp: false,
+                setup_udev: false,
+                limit: 80
+            })
+        ));
+
+        let cli_cancel = Cli::try_parse_from(["battery", "charge-limit", "--cancel-temp"]).unwrap();
+        assert!(matches!(
+            cli_cancel.command,
+            Some(Commands::ChargeLimit {
+                set: None,
+                temp: None,
+                cancel_temp: true,
+                setup_udev: false,
+                limit: 80
+            })
+        ));
+
+        let cli_set = Cli::try_parse_from(["battery", "charge-limit", "--set", "80"]).unwrap();
+        assert!(matches!(
+            cli_set.command,
+            Some(Commands::ChargeLimit {
+                set: Some(80),
+                temp: None,
+                cancel_temp: false,
+                setup_udev: false,
+                limit: 80
+            })
+        ));
+
+        let cli_setup =
+            Cli::try_parse_from(["battery", "charge-limit", "--setup-udev", "--limit", "85"])
+                .unwrap();
+        assert!(matches!(
+            cli_setup.command,
+            Some(Commands::ChargeLimit {
+                set: None,
+                temp: None,
+                cancel_temp: false,
+                setup_udev: true,
+                limit: 85
+            })
+        ));
+
+        // Conflicting flags are rejected by clap
+        assert!(
+            Cli::try_parse_from(["battery", "charge-limit", "--set", "80", "--temp", "100"])
+                .is_err()
+        );
+        assert!(
+            Cli::try_parse_from(["battery", "charge-limit", "--temp", "100", "--cancel-temp"])
+                .is_err()
+        );
+        assert!(
+            Cli::try_parse_from(["battery", "charge-limit", "--setup-udev", "--temp", "100"])
+                .is_err()
         );
     }
 }

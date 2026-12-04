@@ -1,51 +1,77 @@
 use super::state::{ActiveView, AppUi};
+use crate::autopilot::is_app_whitelisted;
 use chrono::{Local, TimeZone};
 use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Cell, List, ListItem, Paragraph, Row, Sparkline, Table, Tabs},
+    widgets::{Block, Borders, Cell, List, ListItem, Paragraph, Row, Sparkline, Table},
     Frame,
 };
 
-pub(super) fn draw_view_bar(f: &mut Frame, app: &AppUi, area: Rect) {
-    let titles: Vec<Line> = ActiveView::all()
-        .iter()
-        .map(|v| {
-            if *v == app.active_view {
-                Line::from(Span::styled(
-                    format!(" {} ", v.label()),
-                    Style::default()
-                        .fg(Color::Black)
-                        .bg(Color::Cyan)
-                        .add_modifier(Modifier::BOLD),
-                ))
-            } else {
-                Line::from(Span::styled(
-                    format!(" {} ", v.label()),
-                    Style::default().fg(Color::Gray),
-                ))
-            }
-        })
-        .collect();
-    let tabs = Tabs::new(titles)
-        .select(app.active_view.index())
-        .divider(Span::styled(" │ ", Style::default().fg(Color::DarkGray)))
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(Color::DarkGray))
-                .title(Span::styled(
-                    " Views ([v] / F1–F4 · Esc -> Apps) ",
-                    Style::default()
-                        .fg(Color::Cyan)
-                        .add_modifier(Modifier::BOLD),
-                )),
-        );
-    f.render_widget(tabs, area);
+pub(super) fn draw_view_bar(f: &mut Frame, app: &mut AppUi, area: Rect) {
+    app.view_bar_area = area;
+    app.view_tab_rects.clear();
+    if area.height == 0 || area.width == 0 {
+        return;
+    }
+
+    let use_full_labels = area.width >= 96;
+    let divider_str = if area.width >= 60 { " │ " } else { " " };
+    let divider_w = divider_str.chars().count() as u16;
+    let right_edge = area.x.saturating_add(area.width);
+
+    let mut spans: Vec<Span> = vec![Span::raw(" ")];
+    let mut x = area.x.saturating_add(1);
+
+    let all_views = ActiveView::all();
+    for (i, &view) in all_views.iter().enumerate() {
+        if x >= right_edge {
+            break;
+        }
+        let text = if use_full_labels {
+            format!(" {} ", view.label())
+        } else {
+            format!(" {} ", view.short_label())
+        };
+        let tab_w = text.chars().count() as u16;
+        let clamped_w = tab_w.min(right_edge.saturating_sub(x));
+        if clamped_w > 0 {
+            app.view_tab_rects
+                .push((Rect::new(x, area.y, clamped_w, area.height), view));
+        }
+
+        let style = if view == app.active_view {
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Cyan)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default()
+                .fg(Color::Gray)
+                .bg(Color::Rgb(28, 32, 40))
+        };
+        spans.push(Span::styled(text, style));
+        x = x.saturating_add(tab_w);
+
+        if i + 1 < all_views.len() && x < right_edge {
+            spans.push(Span::styled(
+                divider_str,
+                Style::default().fg(Color::DarkGray),
+            ));
+            x = x.saturating_add(divider_w);
+        }
+    }
+
+    let hint = "   (Click or v / F1–F4)";
+    if right_edge.saturating_sub(x) >= hint.chars().count() as u16 {
+        spans.push(Span::styled(hint, Style::default().fg(Color::DarkGray)));
+    }
+
+    f.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
-pub(super) fn draw_sleep_view(f: &mut Frame, app: &AppUi, area: Rect) {
+pub(super) fn draw_sleep_view(f: &mut Frame, app: &mut AppUi, area: Rect) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Length(4), Constraint::Min(8)])
@@ -126,6 +152,19 @@ pub(super) fn draw_sleep_view(f: &mut Frame, app: &AppUi, area: Rect) {
         .direction(Direction::Horizontal)
         .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
         .split(chunks[1]);
+    app.sleep_sessions_area = split[0];
+    app.wakeup_sources_area = split[1];
+
+    let sessions_border = if !app.sleep_focus_wakeups {
+        Color::Cyan
+    } else {
+        Color::DarkGray
+    };
+    let wakeups_border = if app.sleep_focus_wakeups {
+        Color::Cyan
+    } else {
+        Color::DarkGray
+    };
 
     // Left: Sleep sessions table
     let session_rows: Vec<Row> = app
@@ -154,7 +193,7 @@ pub(super) fn draw_sleep_view(f: &mut Frame, app: &AppUi, area: Rect) {
             } else {
                 Color::Green
             };
-            Row::new(vec![
+            Row::new([
                 Cell::from(start_str),
                 Cell::from(dur_str),
                 Cell::from(format!("-{drop_pct:.1}%")),
@@ -179,28 +218,37 @@ pub(super) fn draw_sleep_view(f: &mut Frame, app: &AppUi, area: Rect) {
             .style(
                 Style::default()
                     .fg(Color::Yellow)
+                    .bg(Color::Rgb(24, 28, 36))
                     .add_modifier(Modifier::BOLD),
             )
-            .bottom_margin(1),
+            .height(1),
     )
     .block(
         Block::default()
             .borders(Borders::ALL)
-            .border_style(Style::default().fg(Color::DarkGray))
+            .border_style(Style::default().fg(sessions_border))
             .title(Span::styled(
-                format!(" Recent Sleep Sessions ({}) ", app.sleep_sessions.len()),
+                format!(
+                    " Recent Sleep Sessions ({}) [↑/↓ scroll · ←/→ pane] ",
+                    app.sleep_sessions.len()
+                ),
                 Style::default()
                     .fg(Color::White)
                     .add_modifier(Modifier::BOLD),
             )),
-    );
-    f.render_widget(session_table, split[0]);
+    )
+    .row_highlight_style(
+        Style::default()
+            .bg(Color::Rgb(42, 54, 72))
+            .add_modifier(Modifier::BOLD),
+    )
+    .highlight_symbol("▶ ");
+    f.render_stateful_widget(session_table, split[0], &mut app.sleep_sessions_state);
 
     // Right: Kernel wakeup sources
     let wakeup_rows: Vec<Row> = app
         .wakeup_sources
         .iter()
-        .take(20)
         .map(|w| {
             let secs = w.total_time_ms as f64 / 1000.0;
             let time_str = if secs >= 60.0 {
@@ -208,7 +256,7 @@ pub(super) fn draw_sleep_view(f: &mut Frame, app: &AppUi, area: Rect) {
             } else {
                 format!("{secs:.1}s")
             };
-            Row::new(vec![
+            Row::new([
                 Cell::from(w.name.chars().take(22).collect::<String>()),
                 Cell::from(format!("{}", w.event_count)),
                 Cell::from(format!("{}", w.wakeup_count)),
@@ -235,25 +283,32 @@ pub(super) fn draw_sleep_view(f: &mut Frame, app: &AppUi, area: Rect) {
             .style(
                 Style::default()
                     .fg(Color::Yellow)
+                    .bg(Color::Rgb(24, 28, 36))
                     .add_modifier(Modifier::BOLD),
             )
-            .bottom_margin(1),
+            .height(1),
     )
     .block(
         Block::default()
             .borders(Borders::ALL)
-            .border_style(Style::default().fg(Color::DarkGray))
+            .border_style(Style::default().fg(wakeups_border))
             .title(Span::styled(
-                " Top Kernel Wakeups (/sys/class/wakeup) ",
+                format!(" Top Kernel Wakeups ({}) ", app.wakeup_sources.len()),
                 Style::default()
                     .fg(Color::White)
                     .add_modifier(Modifier::BOLD),
             )),
-    );
-    f.render_widget(wakeup_table, split[1]);
+    )
+    .row_highlight_style(
+        Style::default()
+            .bg(Color::Rgb(42, 54, 72))
+            .add_modifier(Modifier::BOLD),
+    )
+    .highlight_symbol("▶ ");
+    f.render_stateful_widget(wakeup_table, split[1], &mut app.wakeup_sources_state);
 }
 
-pub(super) fn draw_health_view(f: &mut Frame, app: &AppUi, area: Rect) {
+pub(super) fn draw_health_view(f: &mut Frame, app: &mut AppUi, area: Rect) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Length(5), Constraint::Min(8)])
@@ -273,10 +328,28 @@ pub(super) fn draw_health_view(f: &mut Frame, app: &AppUi, area: Rect) {
         }
         None => "Needs >= 3 days of daily health samples".to_string(),
     };
-    let limit_text = b
-        .charge_limit_pct
-        .map(|p| format!("{p}%"))
-        .unwrap_or_else(|| "100% (none)".to_string());
+    let limit_text = match (b.charge_limit_pct, &app.temp_charge_limit) {
+        (Some(p), Some(tmp)) if p == tmp.temp_target_pct => {
+            format!("{p}% (temp top-up -> auto-restore to {}%)", tmp.restore_pct)
+        }
+        (Some(p), Some(tmp)) => format!(
+            "{p}% (temp top-up {}% -> auto-restore to {}%)",
+            tmp.temp_target_pct, tmp.restore_pct
+        ),
+        (None, Some(tmp)) => format!(
+            "{}% (temp top-up -> auto-restore to {}%)",
+            tmp.temp_target_pct, tmp.restore_pct
+        ),
+        (Some(p), None) => format!("{p}%"),
+        (None, None) => "100% (none)".to_string(),
+    };
+    let limit_style = if app.temp_charge_limit.is_some() {
+        Style::default()
+            .fg(Color::LightYellow)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(Color::Yellow)
+    };
     let health_color = if b.health_pct >= 85.0 {
         Color::Green
     } else if b.health_pct >= 75.0 {
@@ -308,7 +381,7 @@ pub(super) fn draw_health_view(f: &mut Frame, app: &AppUi, area: Rect) {
                     .add_modifier(Modifier::BOLD),
             ),
             Span::styled("  ·  Charge Limit: ", Style::default().fg(Color::Gray)),
-            Span::styled(limit_text, Style::default().fg(Color::Yellow)),
+            Span::styled(limit_text, limit_style),
         ]),
         Line::from(vec![
             Span::styled(" Wear Projection: ", Style::default().fg(Color::Gray)),
@@ -345,6 +418,7 @@ pub(super) fn draw_health_view(f: &mut Frame, app: &AppUi, area: Rect) {
         .direction(Direction::Horizontal)
         .constraints([Constraint::Percentage(45), Constraint::Percentage(55)])
         .split(chunks[1]);
+    app.health_table_area = split[1];
 
     // Left: Sparkline of daily health %
     let spark_data: Vec<u64> = app
@@ -374,14 +448,13 @@ pub(super) fn draw_health_view(f: &mut Frame, app: &AppUi, area: Rect) {
         .health_history
         .iter()
         .rev()
-        .take(30)
         .map(|h| {
             let dt = Local
                 .timestamp_opt(h.day_ts, 0)
                 .single()
                 .map(|d| d.format("%Y-%m-%d").to_string())
                 .unwrap_or_else(|| h.day_ts.to_string());
-            Row::new(vec![
+            Row::new([
                 Cell::from(dt),
                 Cell::from(format!("{:.1}%", h.health_pct)),
                 Cell::from(format!("{:.2} Wh", h.energy_full_wh)),
@@ -406,25 +479,35 @@ pub(super) fn draw_health_view(f: &mut Frame, app: &AppUi, area: Rect) {
             .style(
                 Style::default()
                     .fg(Color::Yellow)
+                    .bg(Color::Rgb(24, 28, 36))
                     .add_modifier(Modifier::BOLD),
             )
-            .bottom_margin(1),
+            .height(1),
     )
     .block(
         Block::default()
             .borders(Borders::ALL)
-            .border_style(Style::default().fg(Color::DarkGray))
+            .border_style(Style::default().fg(Color::Cyan))
             .title(Span::styled(
-                " Daily Battery Health Log ",
+                format!(
+                    " Daily Battery Health Log ({}) [↑/↓ scroll] ",
+                    app.health_history.len()
+                ),
                 Style::default()
                     .fg(Color::White)
                     .add_modifier(Modifier::BOLD),
             )),
-    );
-    f.render_widget(table, split[1]);
+    )
+    .row_highlight_style(
+        Style::default()
+            .bg(Color::Rgb(42, 54, 72))
+            .add_modifier(Modifier::BOLD),
+    )
+    .highlight_symbol("▶ ");
+    f.render_stateful_widget(table, split[1], &mut app.health_table_state);
 }
 
-pub(super) fn draw_autopilot_view(f: &mut Frame, app: &AppUi, area: Rect) {
+pub(super) fn draw_autopilot_view(f: &mut Frame, app: &mut AppUi, area: Rect) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Length(4), Constraint::Min(8)])
@@ -494,17 +577,24 @@ pub(super) fn draw_autopilot_view(f: &mut Frame, app: &AppUi, area: Rect) {
         .direction(Direction::Horizontal)
         .constraints([Constraint::Percentage(65), Constraint::Percentage(35)])
         .split(chunks[1]);
+    app.autopilot_table_area = split[0];
+    app.autopilot_log_area = split[1];
 
-    // Left: Explainability table
+    let table_border = if !app.autopilot_focus_logs {
+        Color::Cyan
+    } else {
+        Color::DarkGray
+    };
+    let log_border = if app.autopilot_focus_logs {
+        Color::Cyan
+    } else {
+        Color::DarkGray
+    };
+
+    // Left: Explainability table (already filtered 1-to-1 in app.autopilot_explanations)
     let rows: Vec<Row> = app
         .autopilot_explanations
         .iter()
-        .filter(|r| {
-            r.is_frozen
-                || r.live_power_w >= 0.05
-                || r.live_cpu_pct >= 0.1
-                || !matches!(r.category.as_str(), "System" | "Background" | "Desktop UI")
-        })
         .map(|r| {
             let st_color = if r.is_frozen {
                 Color::LightBlue
@@ -517,8 +607,16 @@ pub(super) fn draw_autopilot_view(f: &mut Frame, app: &AppUi, area: Rect) {
             } else {
                 Color::DarkGray
             };
-            Row::new(vec![
-                Cell::from(r.app_name.chars().take(20).collect::<String>()),
+            let prefix = if r.is_frozen {
+                "❄ "
+            } else if is_app_whitelisted(&app.autopilot_config, &r.app_name) {
+                "🛡 "
+            } else {
+                ""
+            };
+            let name_display: String = format!("{prefix}{}", r.app_name).chars().take(20).collect();
+            Row::new([
+                Cell::from(name_display),
                 Cell::from(r.category.chars().take(12).collect::<String>()),
                 Cell::from(format!("{:.2}W", r.live_power_w)),
                 Cell::from(format!("{:.1}%", r.live_cpu_pct)),
@@ -542,22 +640,32 @@ pub(super) fn draw_autopilot_view(f: &mut Frame, app: &AppUi, area: Rect) {
             .style(
                 Style::default()
                     .fg(Color::Yellow)
+                    .bg(Color::Rgb(24, 28, 36))
                     .add_modifier(Modifier::BOLD),
             )
-            .bottom_margin(1),
+            .height(1),
     )
     .block(
         Block::default()
             .borders(Borders::ALL)
-            .border_style(Style::default().fg(Color::DarkGray))
+            .border_style(Style::default().fg(table_border))
             .title(Span::styled(
-                " Live Guard & Freeze Status ",
+                format!(
+                    " Live Guard & Freeze Status ({}) [w: Whitelist · z: Freeze] ",
+                    app.autopilot_explanations.len()
+                ),
                 Style::default()
                     .fg(Color::White)
                     .add_modifier(Modifier::BOLD),
             )),
-    );
-    f.render_widget(table, split[0]);
+    )
+    .row_highlight_style(
+        Style::default()
+            .bg(Color::Rgb(42, 54, 72))
+            .add_modifier(Modifier::BOLD),
+    )
+    .highlight_symbol("▶ ");
+    f.render_stateful_widget(table, split[0], &mut app.autopilot_table_state);
 
     // Right: Recent Smart Saver activity log
     let log_items: Vec<ListItem> = if app.autopilot_logs.is_empty() {
@@ -568,23 +676,27 @@ pub(super) fn draw_autopilot_view(f: &mut Frame, app: &AppUi, area: Rect) {
     } else {
         app.autopilot_logs
             .iter()
-            .take(25)
             .map(|l| ListItem::new(Span::styled(l.clone(), Style::default().fg(Color::Gray))))
             .collect()
     };
 
-    f.render_widget(
-        List::new(log_items).block(
+    let log_list = List::new(log_items)
+        .block(
             Block::default()
                 .borders(Borders::ALL)
-                .border_style(Style::default().fg(Color::DarkGray))
+                .border_style(Style::default().fg(log_border))
                 .title(Span::styled(
-                    " Recent Activity Log ",
+                    format!(" Recent Activity Log ({}) ", app.autopilot_logs.len()),
                     Style::default()
                         .fg(Color::White)
                         .add_modifier(Modifier::BOLD),
                 )),
-        ),
-        split[1],
-    );
+        )
+        .highlight_style(
+            Style::default()
+                .bg(Color::Rgb(42, 54, 72))
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD),
+        );
+    f.render_stateful_widget(log_list, split[1], &mut app.autopilot_log_state);
 }

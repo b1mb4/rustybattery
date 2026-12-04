@@ -728,6 +728,8 @@ impl Database {
                  memory_mb = excluded.memory_mb,
                  pids_count = excluded.pids_count,
                  confidence = CASE
+                     WHEN app_usage_buckets.energy_wh > 0.0 AND excluded.energy_wh <= 0.0 THEN app_usage_buckets.confidence
+                     WHEN app_usage_buckets.energy_wh <= 0.0 AND excluded.energy_wh > 0.0 THEN excluded.confidence
                      WHEN app_usage_buckets.confidence = 'estimated' OR excluded.confidence = 'estimated' THEN 'estimated'
                      WHEN app_usage_buckets.confidence = 'modelled' OR excluded.confidence = 'modelled' THEN 'modelled'
                      ELSE excluded.confidence
@@ -1121,9 +1123,18 @@ impl Database {
                     SUM(energy_wh), SUM(cpu_secs), SUM(active_secs),
                     MAX(peak_power_w), AVG(memory_mb), MAX(pids_count),
                     CASE
-                        WHEN SUM(CASE WHEN confidence = 'estimated' THEN 1 ELSE 0 END) > 0 THEN 'estimated'
-                        WHEN SUM(CASE WHEN confidence = 'modelled' THEN 1 ELSE 0 END) > 0 THEN 'modelled'
-                        ELSE COALESCE(MAX(confidence), 'modelled')
+                        WHEN SUM(CASE WHEN energy_wh > 0.0 THEN 1 ELSE 0 END) > 0 THEN
+                            CASE
+                                WHEN SUM(CASE WHEN energy_wh > 0.0 AND confidence = 'estimated' THEN 1 ELSE 0 END) > 0 THEN 'estimated'
+                                WHEN SUM(CASE WHEN energy_wh > 0.0 AND confidence = 'modelled' THEN 1 ELSE 0 END) > 0 THEN 'modelled'
+                                ELSE COALESCE(MAX(CASE WHEN energy_wh > 0.0 THEN confidence END), 'modelled')
+                            END
+                        ELSE
+                            CASE
+                                WHEN SUM(CASE WHEN confidence = 'estimated' THEN 1 ELSE 0 END) > 0 THEN 'estimated'
+                                WHEN SUM(CASE WHEN confidence = 'modelled' THEN 1 ELSE 0 END) > 0 THEN 'modelled'
+                                ELSE COALESCE(MAX(confidence), 'modelled')
+                            END
                     END
              FROM app_usage_buckets
              WHERE bucket_ts >= ?1
@@ -1170,7 +1181,11 @@ impl Database {
                 existing.pids_count = live.pids_count;
                 existing.is_frozen = live.is_frozen;
                 existing.is_focused = live.is_focused;
-                existing.confidence = existing.confidence.worst(live.confidence);
+                if existing.energy_wh <= 0.0 && live.energy_wh > 0.0 {
+                    existing.confidence = live.confidence;
+                } else if live.energy_wh > 0.0 || existing.energy_wh <= 0.0 {
+                    existing.confidence = existing.confidence.worst(live.confidence);
+                }
                 if live.live_power_w > existing.peak_power_w {
                     existing.peak_power_w = live.live_power_w;
                 }
@@ -1226,9 +1241,18 @@ impl Database {
                     SUM(energy_wh), SUM(cpu_secs), SUM(active_secs),
                     MAX(peak_power_w), AVG(memory_mb), MAX(pids_count),
                     CASE
-                        WHEN SUM(CASE WHEN confidence = 'estimated' THEN 1 ELSE 0 END) > 0 THEN 'estimated'
-                        WHEN SUM(CASE WHEN confidence = 'modelled' THEN 1 ELSE 0 END) > 0 THEN 'modelled'
-                        ELSE COALESCE(MAX(confidence), 'modelled')
+                        WHEN SUM(CASE WHEN energy_wh > 0.0 THEN 1 ELSE 0 END) > 0 THEN
+                            CASE
+                                WHEN SUM(CASE WHEN energy_wh > 0.0 AND confidence = 'estimated' THEN 1 ELSE 0 END) > 0 THEN 'estimated'
+                                WHEN SUM(CASE WHEN energy_wh > 0.0 AND confidence = 'modelled' THEN 1 ELSE 0 END) > 0 THEN 'modelled'
+                                ELSE COALESCE(MAX(CASE WHEN energy_wh > 0.0 THEN confidence END), 'modelled')
+                            END
+                        ELSE
+                            CASE
+                                WHEN SUM(CASE WHEN confidence = 'estimated' THEN 1 ELSE 0 END) > 0 THEN 'estimated'
+                                WHEN SUM(CASE WHEN confidence = 'modelled' THEN 1 ELSE 0 END) > 0 THEN 'modelled'
+                                ELSE COALESCE(MAX(confidence), 'modelled')
+                            END
                     END
              FROM app_usage_buckets
              WHERE bucket_ts >= ?1 AND bucket_ts < ?2
@@ -1959,5 +1983,66 @@ mod tests {
         let curr_rows = db.get_app_breakdown_range(now - 24 * 3600, now).unwrap();
         assert!((prev_rows[0].energy_wh - 2.0).abs() < 1e-6);
         assert!((curr_rows[0].energy_wh - 3.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn ac_ticks_never_downgrade_measured_confidence_in_buckets_or_aggregates() {
+        let db = Database::open_in_memory().unwrap();
+        let mk_delta = |app: &str, energy_wh: f64, conf: Confidence| AppDeltaUsage {
+            app_name: app.to_string(),
+            category: "Browser".to_string(),
+            unit_hint: "app.scope".to_string(),
+            battery_pct: energy_wh / 0.6,
+            focused_battery_pct: 0.0,
+            energy_wh,
+            cpu_secs: 2.0,
+            active_secs: 5.0,
+            focused_secs: 0.0,
+            live_power_w: 4.0,
+            live_cpu_pct: 20.0,
+            live_gpu_pct: 0.0,
+            io_mb_per_s: 0.0,
+            memory_mb: 300.0,
+            pids_count: 4,
+            is_frozen: false,
+            is_focused: false,
+            confidence: conf,
+        };
+
+        // 1. Discharging MeasuredTotalModelledSplit followed by pure AC Modelled in SAME bucket
+        db.record_app_deltas_at(
+            1_200,
+            &[mk_delta("Firefox", 0.5, Confidence::MeasuredTotalModelledSplit)],
+        )
+        .unwrap();
+        db.record_app_deltas_at(1_200, &[mk_delta("Firefox", 0.0, Confidence::Modelled)])
+            .unwrap();
+        // 2. Plus another separate pure-AC bucket (bucket_ts = 1_500)
+        db.record_app_deltas_at(1_500, &[mk_delta("Firefox", 0.0, Confidence::Modelled)])
+            .unwrap();
+
+        // 3. Reverse order in same bucket: AC Modelled first, then discharging MeasuredTotalModelledSplit
+        db.record_app_deltas_at(1_200, &[mk_delta("Ghostty", 0.0, Confidence::Modelled)])
+            .unwrap();
+        db.record_app_deltas_at(
+            1_200,
+            &[mk_delta("Ghostty", 0.3, Confidence::MeasuredTotalModelledSplit)],
+        )
+        .unwrap();
+
+        // Check both get_app_breakdown (with AC live overlay) and get_app_breakdown_range
+        let live_ac = [
+            mk_delta("Firefox", 0.0, Confidence::Modelled),
+            mk_delta("Ghostty", 0.0, Confidence::Modelled),
+        ];
+        let breakdown = db.get_app_breakdown(900, &live_ac).unwrap();
+        let range = db.get_app_breakdown_range(900, 1_800).unwrap();
+
+        for rows in [&breakdown, &range] {
+            let ff = rows.iter().find(|r| r.app_name == "Firefox").unwrap();
+            let gh = rows.iter().find(|r| r.app_name == "Ghostty").unwrap();
+            assert_eq!(ff.confidence, Confidence::MeasuredTotalModelledSplit);
+            assert_eq!(gh.confidence, Confidence::MeasuredTotalModelledSplit);
+        }
     }
 }

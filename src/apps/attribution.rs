@@ -6,6 +6,49 @@ use super::{AppDeltaUsage, ChildProcessInfo, Confidence, Focus, RawAppCounter};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+const DRI_FD_CACHE_TTL: Duration = Duration::from_secs(30);
+
+/// Per-PID cache of `/dev/dri/*` file descriptor numbers (30s TTL) to eliminate thousands
+/// of `/proc/<pid>/fd/*` `readlink` calls on every daemon tick.
+#[derive(Debug, Default)]
+pub struct DriFdCache {
+    entries: HashMap<u32, (Instant, Vec<u32>)>,
+}
+
+impl DriFdCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn get_cached(&self, pid: u32, now: Instant) -> Option<&[u32]> {
+        let (ts, fds) = self.entries.get(&pid)?;
+        (now.saturating_duration_since(*ts) < DRI_FD_CACHE_TTL).then_some(fds.as_slice())
+    }
+
+    pub fn insert(&mut self, pid: u32, now: Instant, fds: Vec<u32>) {
+        self.entries.insert(pid, (now, fds));
+    }
+
+    pub fn invalidate(&mut self, pid: u32) {
+        self.entries.remove(&pid);
+    }
+
+    pub fn prune(&mut self, active_pids: &HashSet<u32>, now: Instant) {
+        self.entries.retain(|pid, (ts, _)| {
+            active_pids.contains(pid) && now.saturating_duration_since(*ts) < DRI_FD_CACHE_TTL
+        });
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
 
 fn read_cgroup_cpu_stat(dir: &Path) -> Option<(u64, u64, u64)> {
     let content = fs::read_to_string(dir.join("cpu.stat")).ok()?;
@@ -103,39 +146,105 @@ pub fn parse_drm_fdinfo(content: &str) -> Option<(String, u64)> {
     Some((key, engine_ns))
 }
 
-fn read_cgroup_gpu_ns(dir: &Path, seen_clients: &mut HashSet<String>) -> u64 {
+pub(super) fn read_pid_gpu_ns_in(
+    proc_root: &Path,
+    pid: u32,
+    now: Instant,
+    dri_cache: &mut DriFdCache,
+    seen_clients: &mut HashSet<String>,
+) -> u64 {
+    let mut total_ns = 0u64;
+
+    if let Some(cached_fds) = dri_cache.get_cached(pid, now) {
+        if cached_fds.is_empty() {
+            return 0;
+        }
+        let mut needs_rescan = false;
+        for &fd in cached_fds {
+            let fdinfo_path = proc_root.join(format!("{pid}/fdinfo/{fd}"));
+            match fs::read_to_string(&fdinfo_path) {
+                Ok(content) => {
+                    if let Some((client_key, ns)) = parse_drm_fdinfo(&content) {
+                        if seen_clients.insert(client_key) {
+                            total_ns = total_ns.saturating_add(ns);
+                        }
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    needs_rescan = true;
+                    break;
+                }
+                Err(_) => {}
+            }
+        }
+        if !needs_rescan {
+            return total_ns;
+        }
+    }
+
+    let fd_dir = proc_root.join(format!("{pid}/fd"));
+    let entries = match fs::read_dir(&fd_dir) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            dri_cache.invalidate(pid);
+            return total_ns;
+        }
+        Err(_) => {
+            dri_cache.insert(pid, now, Vec::new());
+            return total_ns;
+        }
+    };
+
+    let mut dri_fds = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(target) = fs::read_link(entry.path()) else {
+            continue;
+        };
+        if !target.to_string_lossy().starts_with("/dev/dri/") {
+            continue;
+        }
+        let Some(fd_num) = entry.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else {
+            continue;
+        };
+        dri_fds.push(fd_num);
+        let fdinfo_path = proc_root.join(format!("{pid}/fdinfo/{fd_num}"));
+        if let Ok(content) = fs::read_to_string(fdinfo_path) {
+            if let Some((client_key, ns)) = parse_drm_fdinfo(&content) {
+                if seen_clients.insert(client_key) {
+                    total_ns = total_ns.saturating_add(ns);
+                }
+            }
+        }
+    }
+
+    dri_cache.insert(pid, now, dri_fds);
+    total_ns
+}
+
+fn read_cgroup_gpu_ns(
+    dir: &Path,
+    seen_clients: &mut HashSet<String>,
+    seen_pids: &mut HashSet<u32>,
+    dri_cache: &mut DriFdCache,
+    now: Instant,
+) -> u64 {
     let Ok(procs) = fs::read_to_string(dir.join("cgroup.procs")) else {
         return 0;
     };
+    let proc_root = Path::new("/proc");
     let mut total_ns = 0u64;
     for line in procs.lines().take(64) {
         let Ok(pid) = line.trim().parse::<u32>() else {
             continue;
         };
-        let fd_dir = PathBuf::from(format!("/proc/{pid}/fd"));
-        let Ok(entries) = fs::read_dir(fd_dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let Ok(target) = fs::read_link(entry.path()) else {
-                continue;
-            };
-            if !target.to_string_lossy().starts_with("/dev/dri/") {
-                continue;
-            }
-            let fd_name = entry.file_name();
-            let fdinfo_path = PathBuf::from(format!(
-                "/proc/{pid}/fdinfo/{}",
-                fd_name.to_string_lossy()
-            ));
-            if let Ok(content) = fs::read_to_string(fdinfo_path) {
-                if let Some((client_key, ns)) = parse_drm_fdinfo(&content) {
-                    if seen_clients.insert(client_key) {
-                        total_ns = total_ns.saturating_add(ns);
-                    }
-                }
-            }
-        }
+        seen_pids.insert(pid);
+        total_ns = total_ns.saturating_add(read_pid_gpu_ns_in(
+            proc_root,
+            pid,
+            now,
+            dri_cache,
+            seen_clients,
+        ));
     }
     total_ns
 }
@@ -214,14 +323,17 @@ pub fn read_app_child_processes(app_name: &str, limit: usize) -> Vec<ChildProces
     out
 }
 
-fn scan_slice_dir(
-    slice_dir: &Path,
-    slice_type: &str,
-    map: &mut HashMap<String, RawAppCounter>,
-    focused_set: &Focus,
-    user_rules: &[UserAppRule],
-    seen_drm_clients: &mut HashSet<String>,
-) {
+struct ScanCtx<'a> {
+    map: &'a mut HashMap<String, RawAppCounter>,
+    focused_set: &'a Focus,
+    user_rules: &'a [UserAppRule],
+    seen_drm_clients: &'a mut HashSet<String>,
+    seen_pids: &'a mut HashSet<u32>,
+    dri_cache: &'a mut DriFdCache,
+    now: Instant,
+}
+
+fn scan_slice_dir(slice_dir: &Path, slice_type: &str, ctx: &mut ScanCtx<'_>) {
     let Ok(entries) = fs::read_dir(slice_dir) else {
         return;
     };
@@ -233,7 +345,7 @@ fn scan_slice_dir(
         }
         let unit_name = entry.file_name().to_string_lossy().to_string();
         if unit_name.ends_with(".slice") {
-            scan_slice_dir(&path, slice_type, map, focused_set, user_rules, seen_drm_clients);
+            scan_slice_dir(&path, slice_type, ctx);
             continue;
         }
         if unit_name.starts_with("session-") && unit_name.ends_with(".scope") {
@@ -241,7 +353,7 @@ fn scan_slice_dir(
         }
 
         let Some((app_name, category)) =
-            normalize_cgroup_unit_with_rules(&unit_name, slice_type, user_rules)
+            normalize_cgroup_unit_with_rules(&unit_name, slice_type, ctx.user_rules)
         else {
             continue;
         };
@@ -253,30 +365,39 @@ fn scan_slice_dir(
         let frozen = read_cgroup_u64(&path, "cgroup.freeze") == 1 && pids_count > 0;
         let io_bytes = read_cgroup_io_bytes(&path);
         let gpu_ns = if slice_type != "system" && pids_count > 0 && !frozen {
-            read_cgroup_gpu_ns(&path, seen_drm_clients)
+            read_cgroup_gpu_ns(
+                &path,
+                ctx.seen_drm_clients,
+                ctx.seen_pids,
+                ctx.dri_cache,
+                ctx.now,
+            )
         } else {
             0
         };
-        let is_focused = focused_set.contains(&app_name);
+        let is_focused = ctx.focused_set.contains(&app_name);
         let unit_key = path.to_string_lossy().to_string();
 
-        let entry_counter = map.entry(app_name.clone()).or_insert_with(|| RawAppCounter {
-            app_name,
-            category,
-            unit_hint: unit_name.clone(),
-            usage_usec: 0,
-            user_usec: 0,
-            system_usec: 0,
-            memory_bytes: 0,
-            pids_count: 0,
-            is_frozen: false,
-            is_focused: false,
-            unit_usage: HashMap::new(),
-            gpu_ns: 0,
-            unit_gpu_ns: HashMap::new(),
-            io_bytes: 0,
-            unit_io_bytes: HashMap::new(),
-        });
+        let entry_counter = ctx
+            .map
+            .entry(app_name.clone())
+            .or_insert_with(|| RawAppCounter {
+                app_name,
+                category,
+                unit_hint: unit_name.clone(),
+                usage_usec: 0,
+                user_usec: 0,
+                system_usec: 0,
+                memory_bytes: 0,
+                pids_count: 0,
+                is_frozen: false,
+                is_focused: false,
+                unit_usage: HashMap::new(),
+                gpu_ns: 0,
+                unit_gpu_ns: HashMap::new(),
+                io_bytes: 0,
+                unit_io_bytes: HashMap::new(),
+            });
         entry_counter.usage_usec = entry_counter.usage_usec.saturating_add(usage_usec);
         entry_counter.user_usec = entry_counter.user_usec.saturating_add(user_usec);
         entry_counter.system_usec = entry_counter.system_usec.saturating_add(system_usec);
@@ -300,12 +421,17 @@ fn scan_slice_dir(
     }
 }
 
-/// Reads cumulative CPU microseconds, GPU engine time, block I/O, memory, PID counts, and focus state.
-pub fn read_all_app_counters() -> HashMap<String, RawAppCounter> {
+/// Reads cumulative CPU microseconds, GPU engine time (using `dri_cache`), block I/O, memory,
+/// PID counts, and focus state.
+pub fn read_all_app_counters_with_cache(
+    dri_cache: &mut DriFdCache,
+) -> HashMap<String, RawAppCounter> {
     let mut map = HashMap::new();
     let focused_set = detect_focused_apps();
     let user_rules = load_user_app_rules();
     let mut seen_drm_clients = HashSet::new();
+    let mut seen_pids = HashSet::new();
+    let now = Instant::now();
 
     let uid = unsafe { libc::getuid() };
     let user_slice_dir = format!("/sys/fs/cgroup/user.slice/user-{uid}.slice");
@@ -313,48 +439,33 @@ pub fn read_all_app_counters() -> HashMap<String, RawAppCounter> {
     let user_base = Path::new(&user_service_dir);
 
     let mut had_user_app_slice = false;
-    if user_base.exists() {
-        let app_slice = user_base.join("app.slice");
-        if app_slice.exists() {
-            scan_slice_dir(
-                &app_slice,
-                "app",
-                &mut map,
-                &focused_set,
-                &user_rules,
-                &mut seen_drm_clients,
-            );
-            had_user_app_slice = !map.is_empty();
+    {
+        let mut ctx = ScanCtx {
+            map: &mut map,
+            focused_set: &focused_set,
+            user_rules: &user_rules,
+            seen_drm_clients: &mut seen_drm_clients,
+            seen_pids: &mut seen_pids,
+            dri_cache,
+            now,
+        };
+        if user_base.exists() {
+            let app_slice = user_base.join("app.slice");
+            if app_slice.exists() {
+                scan_slice_dir(&app_slice, "app", &mut ctx);
+                had_user_app_slice = !ctx.map.is_empty();
+            }
+            scan_slice_dir(&user_base.join("session.slice"), "session", &mut ctx);
+            scan_slice_dir(&user_base.join("background.slice"), "background", &mut ctx);
         }
-        scan_slice_dir(
-            &user_base.join("session.slice"),
-            "session",
-            &mut map,
-            &focused_set,
-            &user_rules,
-            &mut seen_drm_clients,
-        );
-        scan_slice_dir(
-            &user_base.join("background.slice"),
-            "background",
-            &mut map,
-            &focused_set,
-            &user_rules,
-            &mut seen_drm_clients,
-        );
+
+        let system_slice = Path::new("/sys/fs/cgroup/system.slice");
+        if system_slice.exists() {
+            scan_slice_dir(system_slice, "system", &mut ctx);
+        }
     }
 
-    let system_slice = Path::new("/sys/fs/cgroup/system.slice");
-    if system_slice.exists() {
-        scan_slice_dir(
-            system_slice,
-            "system",
-            &mut map,
-            &focused_set,
-            &user_rules,
-            &mut seen_drm_clients,
-        );
-    }
+    dri_cache.prune(&seen_pids, now);
 
     if !had_user_app_slice || map.is_empty() {
         scan_proc_processes(&mut map, &focused_set);
@@ -365,6 +476,12 @@ pub fn read_all_app_counters() -> HashMap<String, RawAppCounter> {
     }
 
     map
+}
+
+/// Reads cumulative CPU microseconds, GPU engine time, block I/O, memory, PID counts, and focus state.
+pub fn read_all_app_counters() -> HashMap<String, RawAppCounter> {
+    let mut cache = DriFdCache::new();
+    read_all_app_counters_with_cache(&mut cache)
 }
 
 fn record_proc_pid_into_map(
@@ -519,6 +636,7 @@ pub struct AppEnergyTracker {
     pub(super) prev_monotonic_s: f64,
     pub(super) prev_suspended_s: f64,
     pub(super) prev_rapl_packages: Vec<crate::battery::RaplPackageSample>,
+    pub(super) dri_fd_cache: DriFdCache,
     pub max_dt_secs: f64,
 }
 
@@ -530,12 +648,14 @@ impl Default for AppEnergyTracker {
 
 impl AppEnergyTracker {
     pub fn new() -> Self {
-        let initial = read_all_app_counters();
+        let mut dri_fd_cache = DriFdCache::new();
+        let initial = read_all_app_counters_with_cache(&mut dri_fd_cache);
         Self {
             prev_counters: initial,
             prev_monotonic_s: crate::battery::monotonic_secs(),
             prev_suspended_s: crate::battery::suspended_total_secs(),
             prev_rapl_packages: crate::battery::read_rapl_packages(),
+            dri_fd_cache,
             max_dt_secs: DEFAULT_MAX_SAMPLE_DT_SECS,
         }
     }
@@ -554,12 +674,13 @@ impl AppEnergyTracker {
             prev_monotonic_s: 0.0,
             prev_suspended_s: 0.0,
             prev_rapl_packages: Vec::new(),
+            dri_fd_cache: DriFdCache::new(),
             max_dt_secs: max_dt_secs.max(1.0),
         }
     }
 
     /// Samples current app counters, computes per-unit CPU delta over monotonic `dt_secs`,
-    /// and attributes battery energy across active apps, Display & Backlight, System Baseline,
+    /// and attributes battery energy across active apps, Display & Backlight, SoC Idle,
     /// and Unattributed / Hardware & Idle.
     pub fn sample_delta(
         &mut self,
@@ -585,7 +706,7 @@ impl AppEnergyTracker {
         self.prev_rapl_packages = now_rapl;
 
         let cfg = crate::autopilot::load_autopilot_config();
-        let current = read_all_app_counters();
+        let current = read_all_app_counters_with_cache(&mut self.dri_fd_cache);
         let display_w = crate::battery::estimate_display_power_w();
         let hwmon_power_w = if rapl_power_w.is_none() {
             crate::battery::read_hardware_telemetry().hwmon_power_w
@@ -723,23 +844,29 @@ impl AppEnergyTracker {
             12.0
         };
         let hw_power_w = inp.rapl_power_w.or(inp.hwmon_power_w);
-        let (attributed_app_w, app_confidence) = if inp.is_discharging {
-            if let Some(hw_w) = hw_power_w {
-                let hw_active_w = (hw_w - inp.rapl_idle_floor_w.max(0.0)).max(0.0);
-                // Smooth ramp across 0..0.10 activity cores avoids a sharp cliff at low load while
-                // still preventing idle background daemons from absorbing full package draw.
-                let ramp = (activity_cores / 0.10).clamp(0.0, 1.0);
-                let model_cap = activity_cores * w_per_core;
-                let hw_blended = hw_active_w * ramp + hw_active_w.min(model_cap) * (1.0 - ramp);
-                (
-                    app_pool_w.min(hw_blended),
-                    Confidence::MeasuredTotalModelledSplit,
-                )
-            } else {
-                (app_pool_w.min(activity_cores * w_per_core), Confidence::Modelled)
-            }
+        let (raw_compute_w, app_confidence) = if let Some(hw_w) = hw_power_w {
+            let hw_active_w = (hw_w - inp.rapl_idle_floor_w.max(0.0)).max(0.0);
+            // Smooth ramp across 0..0.10 activity cores avoids a sharp cliff at low load while
+            // still preventing idle background daemons from absorbing full package draw.
+            let ramp = (activity_cores / 0.10).clamp(0.0, 1.0);
+            let model_cap = activity_cores * w_per_core;
+            let hw_blended = hw_active_w * ramp + hw_active_w.min(model_cap) * (1.0 - ramp);
+            (hw_blended, Confidence::MeasuredTotalModelledSplit)
         } else {
-            (0.0, Confidence::Modelled)
+            (activity_cores * w_per_core, Confidence::Modelled)
+        };
+
+        let attributed_app_w = if inp.is_discharging {
+            app_pool_w.min(raw_compute_w)
+        } else {
+            0.0
+        };
+        let live_app_w = if inp.is_discharging {
+            attributed_app_w
+        } else {
+            // On AC/Charging, battery drain stays 0.0 (never polluting battery drain tables),
+            // while live watts remain visible for TUI `Live W` and `battery autopilot explain`.
+            raw_compute_w.min(150.0)
         };
         let unattributed_w = if inp.is_discharging {
             (app_pool_w - attributed_app_w).max(0.0)
@@ -751,7 +878,7 @@ impl AppEnergyTracker {
         let full_wh = inp.energy_full_wh.max(10.0);
         let interval_app_batt_pct = (interval_app_wh / full_wh) * 100.0;
 
-        let mut results = Vec::with_capacity(app_deltas.len() + 3);
+        let mut results = Vec::with_capacity(app_deltas.len() + 4);
 
         for (curr, d_usec, d_gpu_ns, d_io_bytes, weight) in app_deltas {
             let share = if total_weight > 0.0 {
@@ -788,7 +915,7 @@ impl AppEnergyTracker {
                 cpu_secs,
                 active_secs,
                 focused_secs,
-                live_power_w: attributed_app_w * share,
+                live_power_w: live_app_w * share,
                 live_cpu_pct,
                 live_gpu_pct,
                 io_mb_per_s,
@@ -824,9 +951,47 @@ impl AppEnergyTracker {
             });
         }
 
-        if inp.is_discharging && (baseline_w + unattributed_w) > 0.05 {
-            let idle_w = baseline_w + unattributed_w;
-            let idle_wh = idle_w * (dt_secs / 3600.0);
+        let remaining_pool_w = if inp.is_discharging {
+            (baseline_w + unattributed_w).max(0.0)
+        } else {
+            0.0
+        };
+        let soc_floor_w = if inp.is_discharging && inp.rapl_idle_floor_w > 0.05 {
+            hw_power_w
+                .map(|hw_w| hw_w.min(inp.rapl_idle_floor_w).min(remaining_pool_w))
+                .filter(|&w| w > 0.05)
+                .unwrap_or(0.0)
+        } else {
+            0.0
+        };
+        let residual_idle_w = (remaining_pool_w - soc_floor_w).max(0.0);
+
+        if inp.is_discharging && soc_floor_w > 0.05 {
+            let soc_wh = soc_floor_w * (dt_secs / 3600.0);
+            results.push(AppDeltaUsage {
+                app_name: "SoC & Hardware Idle (measured)".to_string(),
+                category: "System".to_string(),
+                unit_hint: "soc-idle-measured".to_string(),
+                battery_pct: (soc_wh / full_wh) * 100.0,
+                focused_battery_pct: 0.0,
+                energy_wh: soc_wh,
+                cpu_secs: 0.0,
+                active_secs: dt_secs,
+                focused_secs: 0.0,
+                live_power_w: soc_floor_w,
+                live_cpu_pct: 0.0,
+                live_gpu_pct: 0.0,
+                io_mb_per_s: 0.0,
+                memory_mb: 0.0,
+                pids_count: 0,
+                is_frozen: false,
+                is_focused: false,
+                confidence: Confidence::MeasuredTotalModelledSplit,
+            });
+        }
+
+        if inp.is_discharging && residual_idle_w > 0.05 {
+            let idle_wh = residual_idle_w * (dt_secs / 3600.0);
             results.push(AppDeltaUsage {
                 app_name: "Unattributed / Hardware & Idle".to_string(),
                 category: "System".to_string(),
@@ -837,7 +1002,7 @@ impl AppEnergyTracker {
                 cpu_secs: 0.0,
                 active_secs: dt_secs,
                 focused_secs: 0.0,
-                live_power_w: idle_w,
+                live_power_w: residual_idle_w,
                 live_cpu_pct: 0.0,
                 live_gpu_pct: 0.0,
                 io_mb_per_s: 0.0,

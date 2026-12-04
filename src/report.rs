@@ -227,6 +227,168 @@ pub fn print_wakeup_report(top: usize) -> Result<()> {
     Ok(())
 }
 
+pub const META_CHARGE_LIMIT_RESTORE_PCT: &str = "charge_limit_restore_pct";
+pub const META_CHARGE_LIMIT_TEMP_TARGET_PCT: &str = "charge_limit_temp_target_pct";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TempChargeLimitState {
+    pub temp_target_pct: u8,
+    pub restore_pct: u8,
+}
+
+fn is_command_available(bin: &str) -> bool {
+    if let Ok(path_var) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            if dir.join(bin).is_file() {
+                return true;
+            }
+        }
+    }
+    ["/usr/sbin", "/sbin", "/usr/bin", "/usr/local/sbin", "/usr/local/bin"]
+        .iter()
+        .any(|d| Path::new(d).join(bin).is_file())
+}
+
+/// Reads the currently active temporary charge-limit top-up state from SQLite `meta`, if any.
+pub fn get_active_temp_charge_limit(db: &Database) -> Option<TempChargeLimitState> {
+    let temp_target_pct = db
+        .get_meta(META_CHARGE_LIMIT_TEMP_TARGET_PCT)
+        .and_then(|s| s.trim().parse::<u8>().ok())
+        .filter(|v| (20..=100).contains(v))?;
+    let restore_pct = db
+        .get_meta(META_CHARGE_LIMIT_RESTORE_PCT)
+        .and_then(|s| s.trim().parse::<u8>().ok())
+        .filter(|v| (20..=100).contains(v))?;
+    Some(TempChargeLimitState {
+        temp_target_pct,
+        restore_pct,
+    })
+}
+
+/// Persists temporary top-up target & restore percentages in SQLite `meta`.
+pub fn set_temp_charge_limit_meta(
+    db: &Database,
+    temp_target_pct: u8,
+    restore_pct: u8,
+) -> Result<()> {
+    if !(20..=100).contains(&temp_target_pct) || !(20..=100).contains(&restore_pct) {
+        anyhow::bail!(
+            "Charge limit values must be between 20 and 100 (got target={temp_target_pct}%, restore={restore_pct}%)."
+        );
+    }
+    db.set_meta(META_CHARGE_LIMIT_RESTORE_PCT, &restore_pct.to_string())?;
+    db.set_meta(
+        META_CHARGE_LIMIT_TEMP_TARGET_PCT,
+        &temp_target_pct.to_string(),
+    )?;
+    Ok(())
+}
+
+/// Clears temporary top-up state keys from SQLite `meta`.
+pub fn clear_temp_charge_limit_meta(db: &Database) -> Result<()> {
+    db.delete_meta(META_CHARGE_LIMIT_RESTORE_PCT)?;
+    db.delete_meta(META_CHARGE_LIMIT_TEMP_TARGET_PCT)?;
+    Ok(())
+}
+
+/// Chooses the restore percentage for a temporary top-up:
+/// preserves an already-active restore target if present, otherwise uses the current
+/// hardware `charge_control_end_threshold`, falling back to `80%` if unreadable or already at `target_pct`.
+pub fn resolve_temp_restore_pct(
+    current_hw_pct: Option<u8>,
+    existing_restore_pct: Option<u8>,
+    target_pct: u8,
+) -> u8 {
+    if let Some(prev) = existing_restore_pct.filter(|v| (20..=100).contains(v)) {
+        return if prev != target_pct { prev } else { 80 };
+    }
+    match current_hw_pct {
+        Some(cur) if (20..=100).contains(&cur) && cur != target_pct => cur,
+        _ => 80,
+    }
+}
+
+fn read_current_charge_limit_pct_in(dirs: &[std::path::PathBuf]) -> Option<u8> {
+    for dir in dirs {
+        let parsed = fs::read_to_string(dir.join("charge_control_end_threshold"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u8>().ok())
+            .filter(|v| (20..=100).contains(v));
+        if parsed.is_some() {
+            return parsed;
+        }
+    }
+    None
+}
+
+/// Reads the first valid hardware `charge_control_end_threshold` (20..=100) from sysfs.
+pub fn read_current_charge_limit_pct() -> Option<u8> {
+    read_current_charge_limit_pct_in(&crate::battery::find_battery_dirs())
+}
+
+fn apply_charge_limit_pct_in(
+    dirs: &[std::path::PathBuf],
+    pct: u8,
+    allow_asusctl_fallback: bool,
+) -> Result<String> {
+    if !(20..=100).contains(&pct) {
+        anyhow::bail!("Charge limit must be between 20 and 100 (got {pct}%).");
+    }
+
+    let mut applied: Vec<String> = Vec::new();
+    for dir in dirs {
+        let name = dir
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "BAT0".to_string());
+        let thresh = dir.join("charge_control_end_threshold");
+        if !thresh.exists() {
+            continue;
+        }
+        match fs::write(&thresh, format!("{pct}\n")) {
+            Ok(()) => {
+                applied.push(format!("{name}={pct}% (sysfs)"));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                let asusctl_ok = allow_asusctl_fallback
+                    && std::process::Command::new("asusctl")
+                        .args(["-c", &pct.to_string()])
+                        .output()
+                        .is_ok_and(|o| o.status.success());
+                if asusctl_ok {
+                    applied.push(format!("{name}={pct}% (asusctl)"));
+                    continue;
+                }
+                let tlp_hint = if is_command_available("tlp") {
+                    format!(
+                        "; `tlp` is installed — you can also run `sudo tlp setcharge 0 {pct}`"
+                    )
+                } else {
+                    String::new()
+                };
+                anyhow::bail!(
+                    "Permission denied writing {} (run `battery charge-limit --setup-udev` once for unprivileged access, run with sudo, or use `asusctl`{tlp_hint}).",
+                    thresh.display()
+                );
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+
+    if applied.is_empty() {
+        anyhow::bail!("No `charge_control_end_threshold` sysfs interface found on this hardware.");
+    }
+
+    Ok(format!("Set charge limit to {}", applied.join(", ")))
+}
+
+/// Applies `pct` (20..=100) to all batteries exposing `charge_control_end_threshold`,
+/// falling back to `asusctl -c <pct>` when sysfs write returns `PermissionDenied`.
+pub fn apply_charge_limit_pct(pct: u8) -> Result<String> {
+    let dirs = crate::battery::find_battery_dirs();
+    apply_charge_limit_pct_in(&dirs, pct, true)
+}
+
 pub fn print_charge_limit_helper() {
     print_charge_limit_helper_for(80);
 }
@@ -260,6 +422,17 @@ pub fn print_charge_limit_helper_for(target_pct: u8) {
     }
     if found_sysfs {
         println!(
+            "  • One-time top-up: battery charge-limit --temp 100 (auto-restores previous limit when full or unplugged)"
+        );
+        println!(
+            "  • Unprivileged setup: battery charge-limit --setup-udev --limit {pct} (generates udev 0664 + post-resume script)"
+        );
+        if is_command_available("tlp") {
+            println!(
+                "  ℹ TLP detected: `sudo tlp setcharge 0 {pct}` (or `STOP_CHARGE_THRESH_BAT0={pct}` in /etc/tlp.conf) can also manage charge thresholds."
+            );
+        }
+        println!(
             "  ℹ Note: Some laptop ECs reset charge_control_end_threshold after suspend/hibernate; add a /usr/lib/systemd/system-sleep/ post-resume hook to re-apply {pct}% if reset."
         );
     } else {
@@ -268,6 +441,11 @@ pub fn print_charge_limit_helper_for(target_pct: u8) {
             "  ℹ No `charge_control_end_threshold` exposed under {} on this hardware/driver.",
             base.display()
         );
+        if is_command_available("tlp") {
+            println!(
+                "  ℹ TLP is installed; check `sudo tlp-stat -b` to see if TLP supports battery thresholds on this laptop."
+            );
+        }
     }
 }
 
@@ -335,53 +513,314 @@ pub fn compute_battery_wear_projection(
 }
 
 pub fn run_charge_limit(set_pct: Option<u8>) -> Result<()> {
+    run_charge_limit_with_db(None, set_pct)
+}
+
+pub fn run_charge_limit_with_db(db: Option<&Database>, set_pct: Option<u8>) -> Result<()> {
     let Some(pct) = set_pct else {
         print_charge_limit_helper_for(80);
+        if let Some(temp) = db.and_then(get_active_temp_charge_limit) {
+            println!();
+            println!(
+                "  ⚡ Temporary top-up active: {}% -> will auto-restore to {}% (run `battery charge-limit --cancel-temp` to restore now)",
+                temp.temp_target_pct, temp.restore_pct
+            );
+        }
         return Ok(());
     };
     if !(20..=100).contains(&pct) {
         anyhow::bail!("Charge limit must be between 20 and 100 (got {pct}%).");
     }
 
-    let dirs = crate::battery::find_battery_dirs();
-    let mut found = false;
-    for dir in dirs {
-        let name = dir
-            .file_name()
-            .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_else(|| "BAT0".to_string());
-        let thresh = dir.join("charge_control_end_threshold");
-        if thresh.exists() {
-            found = true;
-            match fs::write(&thresh, format!("{pct}\n")) {
-                Ok(()) => {
-                    println!("✅ Set {name} charge_control_end_threshold to {pct}%");
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                    // Fallback: try unprivileged vendor helper `asusctl -c <pct>` when available
-                    let asusctl_ok = std::process::Command::new("asusctl")
-                        .args(["-c", &pct.to_string()])
-                        .output()
-                        .is_ok_and(|o| o.status.success());
-                    if asusctl_ok {
-                        println!("✅ Set {name} charge limit to {pct}% via `asusctl`");
-                        continue;
-                    }
-                    print_charge_limit_helper_for(pct);
-                    anyhow::bail!(
-                        "Permission denied writing {} (run with sudo or install the udev rule printed above).",
-                        thresh.display()
-                    );
-                }
-                Err(e) => return Err(e.into()),
+    match apply_charge_limit_pct(pct) {
+        Ok(msg) => {
+            if let Some(database) = db {
+                let _ = clear_temp_charge_limit_meta(database);
             }
+            println!("✅ {msg}");
+            Ok(())
+        }
+        Err(e) => {
+            print_charge_limit_helper_for(pct);
+            Err(e)
         }
     }
-    if !found {
-        print_charge_limit_helper_for(pct);
-        anyhow::bail!("No `charge_control_end_threshold` sysfs interface found on this hardware.");
+}
+
+fn run_charge_limit_temp_with<F>(
+    db: &Database,
+    target_pct: u8,
+    current_hw_pct: Option<u8>,
+    apply_fn: F,
+) -> Result<(TempChargeLimitState, String)>
+where
+    F: FnOnce(u8) -> Result<String>,
+{
+    if !(20..=100).contains(&target_pct) {
+        anyhow::bail!("Charge limit must be between 20 and 100 (got {target_pct}%).");
+    }
+    let existing_restore = get_active_temp_charge_limit(db).map(|s| s.restore_pct);
+    let restore_pct = resolve_temp_restore_pct(current_hw_pct, existing_restore, target_pct);
+    let applied_msg = apply_fn(target_pct)?;
+    set_temp_charge_limit_meta(db, target_pct, restore_pct)?;
+    Ok((
+        TempChargeLimitState {
+            temp_target_pct: target_pct,
+            restore_pct,
+        },
+        applied_msg,
+    ))
+}
+
+fn should_warn_sudo_temp_db(euid: u32, has_sudo_user: bool) -> bool {
+    euid == 0 && has_sudo_user
+}
+
+fn warn_if_running_temp_under_sudo(flag_label: &str) {
+    let euid = unsafe { libc::geteuid() };
+    let has_sudo_user = std::env::var_os("SUDO_USER").is_some();
+    if should_warn_sudo_temp_db(euid, has_sudo_user) {
+        eprintln!(
+            "⚠ Warning: running `battery charge-limit {flag_label}` under `sudo` writes to root's database instead of your user daemon's DB, so auto-restore will not see it."
+        );
+        eprintln!(
+            "  → Run `battery charge-limit --setup-udev` once (as your regular user) and install the script so `--temp` / `--cancel-temp` work unprivileged."
+        );
+    }
+}
+
+/// Generates an auditable root setup script installing a `0664` group-writable udev rule for
+/// `charge_control_end_threshold` and a systemd `system-sleep` post-resume hook.
+pub fn generate_charge_limit_setup_script(
+    limit_pct: u8,
+    battery_names: &[String],
+) -> Result<String> {
+    if !(20..=100).contains(&limit_pct) {
+        anyhow::bail!("Charge limit must be between 20 and 100 (got {limit_pct}%).");
+    }
+
+    let safe_names: Vec<String> = battery_names
+        .iter()
+        .filter(|n| {
+            !n.is_empty()
+                && n.len() <= 32
+                && n.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        })
+        .cloned()
+        .collect();
+
+    let mut rule_lines = String::new();
+    if safe_names.is_empty() {
+        let _ = writeln!(
+            rule_lines,
+            "ACTION==\"add|change\", SUBSYSTEM==\"power_supply\", KERNEL==\"BAT*\", TEST==\"charge_control_end_threshold\", ATTR{{charge_control_end_threshold}}=\"{limit_pct}\", RUN+=\"/bin/sh -c 'chgrp ${{TARGET_GROUP}} /sys%p/charge_control_end_threshold && chmod 0664 /sys%p/charge_control_end_threshold'\""
+        );
+    } else {
+        for name in &safe_names {
+            let _ = writeln!(
+                rule_lines,
+                "ACTION==\"add|change\", SUBSYSTEM==\"power_supply\", KERNEL==\"{name}\", TEST==\"charge_control_end_threshold\", ATTR{{charge_control_end_threshold}}=\"{limit_pct}\", RUN+=\"/bin/sh -c 'chgrp ${{TARGET_GROUP}} /sys%p/charge_control_end_threshold && chmod 0664 /sys%p/charge_control_end_threshold'\""
+            );
+        }
+    }
+
+    Ok(format!(
+        r##"#!/usr/bin/env bash
+# Generated by RustyBattery — Unprivileged Charge-Limit udev Rule & Post-Resume Hook
+# Review carefully before running:
+#   Install:   sudo bash "$0"
+#   Uninstall: sudo bash "$0" --uninstall
+set -euo pipefail
+
+UDEV_RULE="/etc/udev/rules.d/99-rustybattery-charge-limit.rules"
+SLEEP_HOOK="/usr/lib/systemd/system-sleep/99-rustybattery-charge-limit"
+LIMIT_PCT="{limit_pct}"
+
+if [[ $EUID -ne 0 ]]; then
+  echo "Please run as root: sudo bash $0" >&2
+  exit 1
+fi
+
+if [[ "${{1:-}}" == "--uninstall" ]]; then
+  echo "Removing RustyBattery charge-limit udev rule & post-resume sleep hook..."
+  rm -f "$UDEV_RULE" "$SLEEP_HOOK"
+  udevadm control --reload-rules 2>/dev/null || true
+  for thresh in /sys/class/power_supply/*/charge_control_end_threshold; do
+    [[ -e "$thresh" ]] || continue
+    chown root:root "$thresh" 2>/dev/null || true
+    chmod 0644 "$thresh" 2>/dev/null || true
+    echo 100 > "$thresh" 2>/dev/null || true
+  done
+  echo "Done. Removed udev rule & sleep hook and restored default charge limit (100%)."
+  exit 0
+fi
+
+TARGET_USER="${{SUDO_USER:-}}"
+if [[ -n "$TARGET_USER" ]]; then
+  TARGET_GROUP=$(id -gn "$TARGET_USER" 2>/dev/null || echo "wheel")
+else
+  TARGET_GROUP="wheel"
+fi
+if [[ ! "$TARGET_GROUP" =~ ^[a-zA-Z0-9._-]+$ ]]; then
+  echo "Refusing unsafe group name: $TARGET_GROUP" >&2
+  exit 1
+fi
+
+echo "[1/3] Installing group-writable (0664, group=$TARGET_GROUP) udev rule at $UDEV_RULE..."
+cat > "$UDEV_RULE" << EOF
+# RustyBattery — allow unprivileged battery charge-limit control & set default ${{LIMIT_PCT}}% limit
+{rule_lines}EOF
+chmod 0644 "$UDEV_RULE"
+
+echo "[2/3] Installing systemd post-resume hook at $SLEEP_HOOK..."
+mkdir -p /usr/lib/systemd/system-sleep
+cat > "$SLEEP_HOOK" << EOF
+#!/usr/bin/env bash
+# Re-apply RustyBattery charge limit & 0664 group permissions after suspend/hibernate
+if [[ "\${{1:-}}" == "post" ]]; then
+  for thresh in /sys/class/power_supply/*/charge_control_end_threshold; do
+    [[ -e "\$thresh" ]] || continue
+    chgrp "$TARGET_GROUP" "\$thresh" 2>/dev/null || true
+    chmod 0664 "\$thresh" 2>/dev/null || true
+    echo "$LIMIT_PCT" > "\$thresh" 2>/dev/null || true
+  done
+fi
+EOF
+chmod 0755 "$SLEEP_HOOK"
+
+echo "[3/3] Reloading udev and applying ${{LIMIT_PCT}}% limit now..."
+udevadm control --reload-rules
+udevadm trigger --subsystem-match=power_supply || true
+for thresh in /sys/class/power_supply/*/charge_control_end_threshold; do
+  [[ -e "$thresh" ]] || continue
+  chgrp "$TARGET_GROUP" "$thresh" 2>/dev/null || true
+  chmod 0664 "$thresh" 2>/dev/null || true
+  echo "$LIMIT_PCT" > "$thresh" 2>/dev/null || true
+done
+
+echo ""
+echo "RustyBattery charge-limit setup complete (default: ${{LIMIT_PCT}}%, group: $TARGET_GROUP, mode: 0664)."
+echo "You can now run unprivileged: battery charge-limit --temp 100"
+echo "To revert later:              sudo bash $0 --uninstall"
+"##
+    ))
+}
+
+fn write_charge_limit_setup_script_to(
+    path: &Path,
+    limit_pct: u8,
+    battery_names: &[String],
+) -> Result<()> {
+    let script = generate_charge_limit_setup_script(limit_pct, battery_names)?;
+    write_atomic_text(path, &script)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
     }
     Ok(())
+}
+
+/// Writes an auditable `~/.local/share/rustybattery/setup-charge-limit.sh` (`0700`) script.
+pub fn write_charge_limit_setup_script(limit_pct: u8) -> Result<std::path::PathBuf> {
+    let battery_names: Vec<String> = crate::battery::find_battery_dirs()
+        .into_iter()
+        .filter(|d| d.join("charge_control_end_threshold").exists())
+        .filter_map(|d| d.file_name().map(|s| s.to_string_lossy().to_string()))
+        .collect();
+    let base = dirs::data_local_dir()
+        .unwrap_or_else(|| std::path::PathBuf::from("."))
+        .join("rustybattery");
+    fs::create_dir_all(&base)?;
+    crate::paths::set_private_dir_mode(&base);
+    let path = base.join("setup-charge-limit.sh");
+    write_charge_limit_setup_script_to(&path, limit_pct, &battery_names)?;
+    Ok(path)
+}
+
+/// Generates `~/.local/share/rustybattery/setup-charge-limit.sh` and prints install/uninstall instructions.
+pub fn run_charge_limit_setup_udev(limit_pct: u8) -> Result<()> {
+    let path = write_charge_limit_setup_script(limit_pct)?;
+    println!("✅ Generated charge-limit udev & post-resume setup script (default limit: {limit_pct}%):");
+    println!("  Path:       {}", path.display());
+    println!("  Inspect:    cat {}", path.display());
+    println!("  Install:    sudo bash {}", path.display());
+    println!("  Uninstall:  sudo bash {} --uninstall", path.display());
+    println!();
+    println!("  Once installed, `battery charge-limit --temp 100` and daemon auto-restore run unprivileged.");
+    Ok(())
+}
+
+/// Temporarily raises/changes the hardware charge limit for a one-time top-up and persists
+/// the previous limit in SQLite `meta` so the background daemon auto-restores it.
+pub fn run_charge_limit_temp(db: &Database, target_pct: u8) -> Result<()> {
+    warn_if_running_temp_under_sudo("--temp");
+    if !(20..=100).contains(&target_pct) {
+        anyhow::bail!("Charge limit must be between 20 and 100 (got {target_pct}%).");
+    }
+    let current_hw = read_current_charge_limit_pct();
+    match run_charge_limit_temp_with(db, target_pct, current_hw, apply_charge_limit_pct) {
+        Ok((state, msg)) => {
+            println!("✅ {msg}");
+            let reach_pct = state.temp_target_pct.saturating_sub(1);
+            println!(
+                "⚡ Temporary top-up active: {}% -> will auto-restore to {}% (when Full, >= {reach_pct}%, or unplugged).",
+                state.temp_target_pct, state.restore_pct
+            );
+            if !crate::service::is_daemon_active(db) {
+                println!(
+                    "  ℹ Note: background daemon is not running; start it (`battery service install`) for auto-restore, or run `battery charge-limit --cancel-temp` manually."
+                );
+            }
+            Ok(())
+        }
+        Err(e) => {
+            print_charge_limit_helper_for(target_pct);
+            Err(e)
+        }
+    }
+}
+
+fn cancel_charge_limit_temp_with<F>(
+    db: &Database,
+    apply_fn: F,
+) -> Result<Option<(TempChargeLimitState, String)>>
+where
+    F: FnOnce(u8) -> Result<String>,
+{
+    let Some(state) = get_active_temp_charge_limit(db) else {
+        return Ok(None);
+    };
+    let applied_msg = apply_fn(state.restore_pct)?;
+    clear_temp_charge_limit_meta(db)?;
+    Ok(Some((state, applied_msg)))
+}
+
+/// Cancels an active temporary top-up and immediately restores the saved charge limit.
+pub fn cancel_charge_limit_temp(db: &Database) -> Result<()> {
+    warn_if_running_temp_under_sudo("--cancel-temp");
+    let restore_hint = get_active_temp_charge_limit(db).map(|s| s.restore_pct);
+    match cancel_charge_limit_temp_with(db, apply_charge_limit_pct) {
+        Ok(Some((state, msg))) => {
+            println!("✅ {msg}");
+            println!(
+                "✔ Cancelled temporary top-up: {}% -> restored to {}%.",
+                state.temp_target_pct, state.restore_pct
+            );
+            Ok(())
+        }
+        Ok(None) => {
+            println!("ℹ No active temporary charge-limit top-up to cancel.");
+            Ok(())
+        }
+        Err(e) => {
+            if let Some(pct) = restore_hint {
+                print_charge_limit_helper_for(pct);
+            }
+            Err(e)
+        }
+    }
 }
 
 pub fn print_report(
@@ -1253,5 +1692,149 @@ mod tests {
         assert!((diff[1].delta_wh - (-3.0)).abs() < 1e-6);
         assert_eq!(diff[2].app_name, "Ghostty");
         assert!((diff[2].delta_wh - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn charge_limit_temp_meta_lifecycle_and_error_safety() {
+        let db = Database::open_in_memory().unwrap();
+        assert_eq!(get_active_temp_charge_limit(&db), None);
+
+        // Unreadable hardware or already at target falls back to 80%
+        assert_eq!(resolve_temp_restore_pct(None, None, 100), 80);
+        assert_eq!(resolve_temp_restore_pct(Some(100), None, 100), 80);
+        assert_eq!(resolve_temp_restore_pct(Some(75), None, 100), 75);
+
+        // If hardware apply fails during --temp, meta must NOT be persisted
+        let fail_res = run_charge_limit_temp_with(&db, 100, Some(75), |_| {
+            anyhow::bail!("permission denied")
+        });
+        assert!(fail_res.is_err());
+        assert_eq!(get_active_temp_charge_limit(&db), None);
+
+        // Out-of-range targets are rejected
+        assert!(run_charge_limit_temp_with(&db, 10, Some(80), |_| Ok("ok".to_string())).is_err());
+        assert!(run_charge_limit_temp_with(&db, 101, Some(80), |_| Ok("ok".to_string())).is_err());
+
+        // Successful --temp 100 with current hw = 75% persists target=100, restore=75
+        let (state, msg) =
+            run_charge_limit_temp_with(&db, 100, Some(75), |p| Ok(format!("applied {p}%")))
+                .unwrap();
+        assert_eq!(
+            state,
+            TempChargeLimitState {
+                temp_target_pct: 100,
+                restore_pct: 75,
+            }
+        );
+        assert_eq!(msg, "applied 100%");
+        assert_eq!(get_active_temp_charge_limit(&db), Some(state));
+        assert_eq!(db.get_meta(META_CHARGE_LIMIT_RESTORE_PCT).as_deref(), Some("75"));
+        assert_eq!(
+            db.get_meta(META_CHARGE_LIMIT_TEMP_TARGET_PCT).as_deref(),
+            Some("100")
+        );
+
+        // Re-running --temp 95 while top-up is already active preserves original restore=75%
+        let (state2, _) =
+            run_charge_limit_temp_with(&db, 95, Some(100), |p| Ok(format!("applied {p}%")))
+                .unwrap();
+        assert_eq!(
+            state2,
+            TempChargeLimitState {
+                temp_target_pct: 95,
+                restore_pct: 75,
+            }
+        );
+        assert_eq!(get_active_temp_charge_limit(&db), Some(state2));
+
+        // If cancel fails to apply hardware restore, meta keys MUST remain intact for retry
+        let cancel_fail = cancel_charge_limit_temp_with(&db, |_| anyhow::bail!("ec busy"));
+        assert!(cancel_fail.is_err());
+        assert_eq!(get_active_temp_charge_limit(&db), Some(state2));
+
+        // Successful cancel restores 75% and clears both meta keys
+        let mut applied_pct = 0u8;
+        let cancelled = cancel_charge_limit_temp_with(&db, |p| {
+            applied_pct = p;
+            Ok(format!("restored {p}%"))
+        })
+        .unwrap();
+        assert_eq!(applied_pct, 75);
+        assert!(cancelled.is_some());
+        assert_eq!(get_active_temp_charge_limit(&db), None);
+        assert_eq!(db.get_meta(META_CHARGE_LIMIT_RESTORE_PCT), None);
+        assert_eq!(db.get_meta(META_CHARGE_LIMIT_TEMP_TARGET_PCT), None);
+
+        // Cancelling again when nothing is active returns Ok(None)
+        assert!(cancel_charge_limit_temp_with(&db, |_| Ok("noop".to_string()))
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn apply_and_read_charge_limit_pct_in_temp_sysfs() {
+        let uniq = format!(
+            "rb_charge_limit_{}_{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        );
+        let bat_dir = std::env::temp_dir().join(uniq).join("BAT0");
+        fs::create_dir_all(&bat_dir).unwrap();
+        fs::write(bat_dir.join("charge_control_end_threshold"), "80\n").unwrap();
+
+        let dirs = [bat_dir.clone()];
+        assert_eq!(read_current_charge_limit_pct_in(&dirs), Some(80));
+
+        let msg = apply_charge_limit_pct_in(&dirs, 100, false).unwrap();
+        assert!(msg.contains("BAT0=100%"));
+        assert_eq!(read_current_charge_limit_pct_in(&dirs), Some(100));
+
+        assert!(apply_charge_limit_pct_in(&dirs, 15, false).is_err());
+        let _ = fs::remove_dir_all(bat_dir.parent().unwrap());
+    }
+
+    #[test]
+    fn setup_udev_script_generates_0664_rule_sleep_hook_and_uninstall_with_0700_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Invalid limits rejected
+        assert!(generate_charge_limit_setup_script(10, &[]).is_err());
+        assert!(generate_charge_limit_setup_script(101, &[]).is_err());
+
+        // Unsafe battery name is filtered out; valid battery name is kept
+        let bats = ["BAT0".to_string(), "bad;rm -rf /".to_string()];
+        let script = generate_charge_limit_setup_script(85, &bats).unwrap();
+        assert!(script.contains("LIMIT_PCT=\"85\""));
+        assert!(script.contains("KERNEL==\"BAT0\""));
+        assert!(!script.contains("rm -rf"));
+        assert!(script.contains("chmod 0664"));
+        assert!(script.contains("/etc/udev/rules.d/99-rustybattery-charge-limit.rules"));
+        assert!(script.contains("/usr/lib/systemd/system-sleep/99-rustybattery-charge-limit"));
+        assert!(script.contains("--uninstall"));
+
+        // Fallback to BAT* when no battery names supplied
+        let fallback = generate_charge_limit_setup_script(80, &[]).unwrap();
+        assert!(fallback.contains("KERNEL==\"BAT*\""));
+
+        // Writing script sets executable 0700 permissions
+        let uniq = format!(
+            "rb_setup_udev_{}_{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        );
+        let dir = std::env::temp_dir().join(uniq);
+        let script_path = dir.join("setup-charge-limit.sh");
+        write_charge_limit_setup_script_to(&script_path, 80, &["BAT0".to_string()]).unwrap();
+        let mode = fs::metadata(&script_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn sudo_temp_db_warning_triggers_only_for_sudo_root() {
+        assert!(should_warn_sudo_temp_db(0, true));
+        assert!(!should_warn_sudo_temp_db(0, false));
+        assert!(!should_warn_sudo_temp_db(1000, true));
+        assert!(!should_warn_sudo_temp_db(1000, false));
     }
 }

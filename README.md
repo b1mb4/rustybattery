@@ -2,23 +2,23 @@
 
 ## 📋 Patch Notes
 
-### **Version 0.15.0** *(Latest)*
-- **🔋 Hardware Sensors, GPU/IO Tracking & Process Drill-Down:**
-  - Added unprivileged `hwmon`/`drm` telemetry (APU/GPU power, CPU/GPU/NVMe temperatures, fan RPM, and GPU load) for hardware-backed power attribution without root RAPL access.
-  - Added per-app GPU and disk I/O attribution, `battery summary --expand <app>` + TUI top-process drill-down, `session-*.scope` tracking, and cleaner GNOME session helper grouping.
-- **🤖 Smart Autopilot 2.0 & Battery Longevity:**
-  - Fixed GNOME and `systemd-inhibit` freeze guards to match per app instead of blocking all apps globally, using a shared 15s snapshot cache.
-  - Added `battery autopilot explain`, Smart Saver status in the TUI App Inspector, runaway background drain spike alerts, battery wear projection (`%/month` & ETA to 80%), and `asusctl` fallback for `charge-limit --set`.
-- **🖥️ Multi-View TUI, `battery diff` & Exports:**
-  - Added multi-view TUI switching (`v` / `F1`–`F4`) for **Apps**, **Sleep & Wakeups**, **Battery Health**, and **Autopilot & Guards**.
-  - Added `battery diff` (`--week`, `--days`, `--json`) to compare drain and top app changes between two time windows.
-  - Added `battery statusbar --format json`, hardware Prometheus gauges, and strictly monotonic `rustybattery_app_energy_wh_total` counters across DB prunes.
-- **⚡ Daemon Efficiency & Reliability:**
-  - Batched daemon SQLite writes every 30s, capped WAL size at 1 MB with hourly checkpoints, slowed polling when idle on AC or screen-off, and added a `systemd-inhibit --mode=delay` lock so pre-sleep hooks finish before suspend.
-  - Fixed RAPL MMIO double-counting and counter wrap-around, weighted dual-battery percentage by energy, preserved status/sleep boundaries during `>7d` downsampling, improved shell completions, and modularized the codebase.
+### **Version 0.16.0** *(Latest)*
+- **🖱️ Full TUI Mouse Support, Interactive Views & Spike Badge:**
+  - Fixed TUI mouse tracking being disabled on startup across xterm-compatible terminals (Ghostty, GNOME Terminal/Ptyxis, Kitty, Alacritty, Konsole, tmux).
+  - Added a clickable View Switcher Bar (`F1`–`F4`), stateful keyboard & mouse scrolling across **Sleep**, **Health**, and **Autopilot** views (with `[w]`/`[z]`/`[x]` actions directly in `F4`), modal mouse click/scroll support, and a 2-tick `🔥 Spike` badge.
+- **🔋 Charge-Limit "Top-Up Once" & Unprivileged Setup:**
+  - Added `battery charge-limit --temp <PCT>` and `--cancel-temp` with automatic daemon restore on target, `Full`, or unplug, displayed in `doctor`, `charge-limit`, and TUI `F3 Health`.
+  - Added `battery charge-limit --setup-udev [--limit 80]` to generate an auditable udev + post-resume hook script for unprivileged charge-limit control (plus a warning if `--temp` is run under `sudo`).
+- **⚡ 10× Leaner Daemon & Attribution Accuracy:**
+  - Added a 30s per-PID DRI fd cache, zero-polling signal-pipe sleep, and charge-limit-aware 15s idle AC polling to dramatically reduce daemon CPU and wakeups.
+  - Fixed Wayland/KMS screen-off detection (`dpms`) and non-linear backlight power scaling, split measured SoC idle floor from unknown unattributed power, enabled live watts on AC without downgrading SQLite battery confidence, and grouped display managers under `System`.
 
 <details>
-<summary><b>Previous Releases (v0.1.0 – v0.14.1)</b></summary>
+<summary><b>Previous Releases (v0.1.0 – v0.15.0)</b></summary>
+
+- **Version 0.15.0:**
+  - Added unprivileged `hwmon`/`drm` hardware telemetry, per-app GPU/disk I/O attribution, process drill-down (`summary --expand`), multi-view TUI (`F1`–`F4`), `battery diff`, `statusbar --format json`, `battery autopilot explain`, runaway-drain spike alerts, battery wear projection, and `asusctl` fallback for `charge-limit --set`.
+  - Fixed per-app GNOME/`systemd-inhibit` freeze guards, RAPL MMIO double-counting & wrap-around, dual-battery weighting, and batched daemon SQLite writes (30s, 1 MB WAL cap) with adaptive idle polling and a pre-sleep inhibitor lock.
 
 - **Version 0.14.1:**
   - Restricted exported files to `0600` without touching parent folder permissions, validated `--hibernate-delay`, guarded swapfile creation against removable USB drives, required `--yes` for non-interactive `battery optimize`, hardened `config.toml` safe-mode fallback + `flock` atomic writes, and added core desktop/terminal protection in `battery stop`.

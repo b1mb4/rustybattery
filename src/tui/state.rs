@@ -1,8 +1,8 @@
 use crate::apps::{AppDeltaUsage, AppEnergyTracker, ChildProcessInfo};
 use crate::autopilot::{
-    explain_all_apps, get_autopilot_log, is_autopilot_enabled, last_config_error,
-    load_autopilot_config, toggle_app_whitelist, AppAutopilotExplanation, AutopilotConfig,
-    SmartAutopilot,
+    explain_all_apps, get_autopilot_log, is_app_whitelisted, is_autopilot_enabled,
+    last_config_error, load_autopilot_config, toggle_app_whitelist, AppAutopilotExplanation,
+    AutopilotConfig, SmartAutopilot,
 };
 use crate::battery::{read_battery_snapshot, BatterySnapshot};
 use crate::db::{
@@ -13,12 +13,17 @@ use crate::optimize::{
     inspect_s2idle_status, set_app_frozen, OptimizationReport, OptimizationTarget, S2IdleStatus,
 };
 use crate::report::{
-    compute_battery_wear_projection, read_wakeup_sources, BatteryWearProjection, WakeupSourceEntry,
+    compute_battery_wear_projection, get_active_temp_charge_limit, read_wakeup_sources,
+    BatteryWearProjection, TempChargeLimitState, WakeupSourceEntry,
 };
 use crate::service::{is_daemon_active, is_service_file_installed};
-use crate::statusbar::read_cached_status;
+use crate::statusbar::{is_runaway_background_spike, read_cached_status};
 use anyhow::Result;
-use ratatui::{layout::Rect, widgets::TableState};
+use ratatui::{
+    layout::Rect,
+    widgets::{ListState, TableState},
+};
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -216,10 +221,71 @@ impl ActiveView {
         }
     }
 
+    pub fn short_label(&self) -> &'static str {
+        match self {
+            ActiveView::Apps => "F1 Apps",
+            ActiveView::Sleep => "F2 Sleep",
+            ActiveView::Health => "F3 Health",
+            ActiveView::Autopilot => "F4 Autopilot",
+        }
+    }
+
     pub fn next(&self) -> Self {
         let all = Self::all();
         all[(self.index() + 1) % all.len()]
     }
+}
+
+/// Returns `true` when an unfocused, non-frozen, non-System app row is currently spiking
+/// (matching the daemon's `is_runaway_background_spike` anomaly detector).
+pub fn is_app_row_spiking(row: &AppSummaryRow, hist_avg_w: Option<f64>) -> bool {
+    if row.is_focused || row.is_frozen || row.category == "System" {
+        return false;
+    }
+    is_runaway_background_spike(
+        row.live_power_w,
+        row.live_cpu_pct,
+        row.live_gpu_pct,
+        hist_avg_w,
+    )
+}
+
+pub(super) fn clamp_table_selection(state: &mut TableState, len: usize) {
+    if len == 0 {
+        state.select(None);
+    } else {
+        let idx = state.selected().unwrap_or(0).min(len - 1);
+        state.select(Some(idx));
+    }
+}
+
+pub(super) fn clamp_list_selection(state: &mut ListState, len: usize) {
+    if len == 0 {
+        state.select(None);
+    } else {
+        let idx = state.selected().unwrap_or(0).min(len - 1);
+        state.select(Some(idx));
+    }
+}
+
+pub(super) fn move_table_selection(state: &mut TableState, len: usize, delta: isize) {
+    if len == 0 {
+        state.select(None);
+        return;
+    }
+    let current = state.selected().unwrap_or(0) as isize;
+    let next = (current + delta).clamp(0, (len as isize) - 1) as usize;
+    state.select(Some(next));
+}
+
+pub(super) fn move_list_selection(state: &mut ListState, len: usize, delta: isize) {
+    if len == 0 {
+        state.select(None);
+        return;
+    }
+    let current = state.selected().unwrap_or(0) as isize;
+    let next = (current + delta).clamp(0, (len as isize) - 1) as usize;
+    state.select(Some(next));
 }
 
 pub struct AppUi {
@@ -230,6 +296,8 @@ pub struct AppUi {
     pub history: Vec<BatteryHistoryPoint>,
     pub raw_apps: Vec<AppSummaryRow>,
     pub apps: Vec<AppSummaryRow>,
+    pub spiking_apps: HashSet<String>,
+    pub spike_streak: HashMap<String, u8>,
     pub live_deltas: Vec<AppDeltaUsage>,
     pub selected_app_buckets: Vec<(i64, f64, f64)>,
     pub selected_app_procs: Vec<ChildProcessInfo>,
@@ -240,6 +308,7 @@ pub struct AppUi {
     pub s2idle_status: Option<S2IdleStatus>,
     pub health_history: Vec<BatteryHealthPoint>,
     pub wear_projection: Option<BatteryWearProjection>,
+    pub temp_charge_limit: Option<TempChargeLimitState>,
     pub autopilot_explanations: Vec<AppAutopilotExplanation>,
     pub window: TimeWindow,
     pub sort_by: SortColumn,
@@ -249,10 +318,34 @@ pub struct AppUi {
     pub details_modal_open: bool,
     pub search_query: String,
     pub search_active: bool,
+    pub view_bar_area: Rect,
+    pub view_tab_rects: Vec<(Rect, ActiveView)>,
     pub tabs_area: Rect,
+    pub time_tab_rects: Vec<(Rect, TimeWindow)>,
     pub filter_area: Rect,
     pub table_area: Rect,
     pub table_state: TableState,
+    pub sleep_sessions_area: Rect,
+    pub wakeup_sources_area: Rect,
+    pub sleep_sessions_state: TableState,
+    pub wakeup_sources_state: TableState,
+    pub sleep_focus_wakeups: bool,
+    pub health_table_area: Rect,
+    pub health_table_state: TableState,
+    pub autopilot_table_area: Rect,
+    pub autopilot_log_area: Rect,
+    pub autopilot_table_state: TableState,
+    pub autopilot_log_state: ListState,
+    pub autopilot_focus_logs: bool,
+    pub modal_area: Rect,
+    pub modal_list_area: Rect,
+    pub optimizer_list_state: ListState,
+    pub optimizer_run_area: Rect,
+    pub optimizer_cancel_area: Rect,
+    pub autopilot_modal_list_state: ListState,
+    pub confirm_yes_area: Rect,
+    pub confirm_no_area: Rect,
+    pub details_action_rects: Vec<(Rect, char)>,
     pub daemon_running: bool,
     pub service_installed: bool,
     pub autopilot_enabled: bool,
@@ -292,6 +385,8 @@ impl AppUi {
             history: Vec::new(),
             raw_apps: Vec::new(),
             apps: Vec::new(),
+            spiking_apps: HashSet::new(),
+            spike_streak: HashMap::new(),
             live_deltas: Vec::new(),
             selected_app_buckets: Vec::new(),
             selected_app_procs: Vec::new(),
@@ -302,6 +397,7 @@ impl AppUi {
             s2idle_status: None,
             health_history: Vec::new(),
             wear_projection: None,
+            temp_charge_limit: None,
             autopilot_explanations: Vec::new(),
             window: TimeWindow::SinceCharge,
             sort_by: SortColumn::BatteryPct,
@@ -311,10 +407,34 @@ impl AppUi {
             details_modal_open: false,
             search_query: String::new(),
             search_active: false,
+            view_bar_area: Rect::default(),
+            view_tab_rects: Vec::new(),
             tabs_area: Rect::default(),
+            time_tab_rects: Vec::new(),
             filter_area: Rect::default(),
             table_area: Rect::default(),
             table_state: TableState::default(),
+            sleep_sessions_area: Rect::default(),
+            wakeup_sources_area: Rect::default(),
+            sleep_sessions_state: TableState::default(),
+            wakeup_sources_state: TableState::default(),
+            sleep_focus_wakeups: false,
+            health_table_area: Rect::default(),
+            health_table_state: TableState::default(),
+            autopilot_table_area: Rect::default(),
+            autopilot_log_area: Rect::default(),
+            autopilot_table_state: TableState::default(),
+            autopilot_log_state: ListState::default(),
+            autopilot_focus_logs: false,
+            modal_area: Rect::default(),
+            modal_list_area: Rect::default(),
+            optimizer_list_state: ListState::default(),
+            optimizer_run_area: Rect::default(),
+            optimizer_cancel_area: Rect::default(),
+            autopilot_modal_list_state: ListState::default(),
+            confirm_yes_area: Rect::default(),
+            confirm_no_area: Rect::default(),
+            details_action_rects: Vec::new(),
             daemon_running,
             service_installed: is_service_file_installed(),
             autopilot_enabled,
@@ -333,6 +453,75 @@ impl AppUi {
         ui.table_state.select(Some(0));
         ui.refresh_data(false)?;
         Ok(ui)
+    }
+
+    /// Clears all frame-local hit-test rectangles before each render pass so clicks never
+    /// match stale regions from a previous view or closed modal.
+    pub fn reset_hit_areas(&mut self) {
+        self.view_bar_area = Rect::default();
+        self.view_tab_rects.clear();
+        self.tabs_area = Rect::default();
+        self.time_tab_rects.clear();
+        self.filter_area = Rect::default();
+        self.table_area = Rect::default();
+        self.sleep_sessions_area = Rect::default();
+        self.wakeup_sources_area = Rect::default();
+        self.health_table_area = Rect::default();
+        self.autopilot_table_area = Rect::default();
+        self.autopilot_log_area = Rect::default();
+        self.modal_area = Rect::default();
+        self.modal_list_area = Rect::default();
+        self.optimizer_run_area = Rect::default();
+        self.optimizer_cancel_area = Rect::default();
+        self.confirm_yes_area = Rect::default();
+        self.confirm_no_area = Rect::default();
+        self.details_action_rects.clear();
+    }
+
+    /// Updates the 2-tick spike hysteresis tracker and active `spiking_apps` set.
+    /// Excludes focused, frozen, System, and whitelisted apps; requires 2 consecutive live
+    /// ticks (`advance_streak == true`) above spike thresholds so single-tick blips do not flash.
+    pub fn refresh_spiking_apps(&mut self, advance_streak: bool) {
+        let since_7d = chrono::Utc::now().timestamp() - 7 * 86_400;
+        let mut active_candidates = HashSet::new();
+        for row in &self.raw_apps {
+            if row.is_focused
+                || row.is_frozen
+                || row.category == "System"
+                || is_app_whitelisted(&self.autopilot_config, &row.app_name)
+            {
+                continue;
+            }
+            if row.live_power_w >= 3.0 && (row.live_cpu_pct >= 25.0 || row.live_gpu_pct >= 40.0) {
+                let hist_avg = self.db.get_app_avg_active_power_w(&row.app_name, since_7d);
+                if is_app_row_spiking(row, hist_avg) {
+                    active_candidates.insert(row.app_name.clone());
+                }
+            }
+        }
+
+        self.spike_streak
+            .retain(|name, _| active_candidates.contains(name));
+        if advance_streak {
+            for name in active_candidates {
+                let entry = self.spike_streak.entry(name).or_insert(0);
+                *entry = entry.saturating_add(1);
+            }
+        }
+
+        self.spiking_apps = self
+            .spike_streak
+            .iter()
+            .filter_map(|(name, &count)| (count >= 2).then(|| name.clone()))
+            .collect();
+    }
+
+    pub fn is_app_spiking(&self, row: &AppSummaryRow) -> bool {
+        !row.is_focused
+            && !row.is_frozen
+            && row.category != "System"
+            && !is_app_whitelisted(&self.autopilot_config, &row.app_name)
+            && self.spiking_apps.contains(&row.app_name)
     }
 
     pub fn compute_since_ts(&self) -> i64 {
@@ -411,6 +600,7 @@ impl AppUi {
             .db
             .get_app_breakdown(self.since_ts, &self.live_deltas)
             .unwrap_or_default();
+        self.refresh_spiking_apps(sample_live_tick);
         self.apply_filter_and_sort();
         self.refresh_active_view_data();
         Ok(())
@@ -434,15 +624,35 @@ impl AppUi {
                     .map(|(_, entries)| entries)
                     .unwrap_or_default();
                 self.s2idle_status = Some(inspect_s2idle_status());
+                clamp_table_selection(&mut self.sleep_sessions_state, self.sleep_sessions.len());
+                clamp_table_selection(&mut self.wakeup_sources_state, self.wakeup_sources.len());
             }
             ActiveView::Health => {
                 self.health_history = self.db.get_health_history(90);
                 self.wear_projection = compute_battery_wear_projection(&self.health_history);
+                self.temp_charge_limit = get_active_temp_charge_limit(&self.db);
+                clamp_table_selection(&mut self.health_table_state, self.health_history.len());
             }
             ActiveView::Autopilot => {
                 self.autopilot_explanations =
-                    explain_all_apps(&self.autopilot_config, &self.live_deltas);
+                    explain_all_apps(&self.autopilot_config, &self.live_deltas)
+                        .into_iter()
+                        .filter(|r| {
+                            r.is_frozen
+                                || r.live_power_w >= 0.05
+                                || r.live_cpu_pct >= 0.1
+                                || !matches!(
+                                    r.category.as_str(),
+                                    "System" | "Background" | "Desktop UI"
+                                )
+                        })
+                        .collect();
                 self.autopilot_logs = get_autopilot_log(&self.db);
+                clamp_table_selection(
+                    &mut self.autopilot_table_state,
+                    self.autopilot_explanations.len(),
+                );
+                clamp_list_selection(&mut self.autopilot_log_state, self.autopilot_logs.len());
             }
         }
     }
@@ -530,24 +740,77 @@ impl AppUi {
         if self.apps.is_empty() {
             return;
         }
-        let current = self.table_state.selected().unwrap_or(0) as isize;
-        let next = (current + delta).clamp(0, (self.apps.len() as isize) - 1) as usize;
-        self.table_state.select(Some(next));
+        move_table_selection(&mut self.table_state, self.apps.len(), delta);
         self.update_selected_app_buckets();
+    }
+
+    pub fn move_active_view_selection(&mut self, delta: isize) {
+        match self.active_view {
+            ActiveView::Apps => self.move_selection(delta),
+            ActiveView::Sleep => {
+                if self.sleep_focus_wakeups {
+                    move_table_selection(
+                        &mut self.wakeup_sources_state,
+                        self.wakeup_sources.len(),
+                        delta,
+                    );
+                } else {
+                    move_table_selection(
+                        &mut self.sleep_sessions_state,
+                        self.sleep_sessions.len(),
+                        delta,
+                    );
+                }
+            }
+            ActiveView::Health => {
+                move_table_selection(
+                    &mut self.health_table_state,
+                    self.health_history.len(),
+                    delta,
+                );
+            }
+            ActiveView::Autopilot => {
+                if self.autopilot_focus_logs {
+                    move_list_selection(
+                        &mut self.autopilot_log_state,
+                        self.autopilot_logs.len(),
+                        delta,
+                    );
+                } else {
+                    move_table_selection(
+                        &mut self.autopilot_table_state,
+                        self.autopilot_explanations.len(),
+                        delta,
+                    );
+                }
+            }
+        }
     }
 }
 
-
 impl AppUi {
+    fn selected_action_target(&self) -> Option<(String, bool)> {
+        match self.active_view {
+            ActiveView::Apps => {
+                let idx = self.table_state.selected()?;
+                let sel = self.apps.get(idx)?;
+                Some((sel.app_name.clone(), sel.is_frozen))
+            }
+            ActiveView::Autopilot => {
+                let idx = self.autopilot_table_state.selected()?;
+                let sel = self.autopilot_explanations.get(idx)?;
+                Some((sel.app_name.clone(), sel.is_frozen))
+            }
+            ActiveView::Sleep | ActiveView::Health => None,
+        }
+    }
+
     pub(super) fn handle_selected_app_action(&mut self, action: char) -> Result<()> {
-        let Some(idx) = self.table_state.selected() else {
-            return Ok(());
-        };
-        let Some(sel) = self.apps.get(idx).cloned() else {
+        let Some((app_name, is_frozen)) = self.selected_action_target() else {
             return Ok(());
         };
         match action {
-            'z' => match set_app_frozen(&sel.app_name, !sel.is_frozen) {
+            'z' => match set_app_frozen(&app_name, !is_frozen) {
                 Ok(msg) => {
                     self.refresh_data(true)?;
                     self.status_message = Some((msg, Instant::now()));
@@ -557,21 +820,21 @@ impl AppUi {
                 }
             },
             'x' => {
-                self.confirm_stop_app = Some(sel.app_name);
+                self.confirm_stop_app = Some(app_name);
             }
             'w' => {
-                if let Ok(added) = toggle_app_whitelist(&sel.app_name) {
-                    if added && sel.is_frozen {
-                        let _ = set_app_frozen(&sel.app_name, false);
+                if let Ok(added) = toggle_app_whitelist(&app_name) {
+                    if added && is_frozen {
+                        let _ = set_app_frozen(&app_name, false);
                     }
                     self.refresh_data(true)?;
                     let msg = if added {
                         format!(
                             "🛡 Whitelisted {} (protected from Smart Saver)",
-                            sel.app_name
+                            app_name
                         )
                     } else {
-                        format!("Removed {} from Smart Saver whitelist", sel.app_name)
+                        format!("Removed {} from Smart Saver whitelist", app_name)
                     };
                     self.status_message = Some((msg, Instant::now()));
                 }

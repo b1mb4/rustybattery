@@ -9,7 +9,7 @@ use ratatui::{
     Frame,
 };
 
-pub(super) fn draw_app_details_modal(f: &mut Frame, app: &AppUi, area: Rect) {
+pub(super) fn draw_app_details_modal(f: &mut Frame, app: &mut AppUi, area: Rect) {
     let popup_width = area.width.saturating_sub(6).min(64);
     let popup_height = area.height.saturating_sub(4).min(20);
     let popup_area = Rect {
@@ -18,12 +18,13 @@ pub(super) fn draw_app_details_modal(f: &mut Frame, app: &AppUi, area: Rect) {
         width: popup_width,
         height: popup_height,
     };
+    app.modal_area = popup_area;
 
     f.render_widget(Clear, popup_area);
     draw_app_inspector(f, app, popup_area, true);
 }
 
-pub(super) fn draw_app_inspector(f: &mut Frame, app: &AppUi, area: Rect, is_modal: bool) {
+pub(super) fn draw_app_inspector(f: &mut Frame, app: &mut AppUi, area: Rect, is_modal: bool) {
     let title = if is_modal {
         " 🔍 App Battery Details [Esc / Enter / d: Close] "
     } else {
@@ -61,11 +62,12 @@ pub(super) fn draw_app_inspector(f: &mut Frame, app: &AppUi, area: Rect, is_moda
         );
         return;
     };
-    let Some(sel) = app.apps.get(idx) else {
+    let Some(sel) = app.apps.get(idx).cloned() else {
         return;
     };
 
     let (icon, cat_color) = category_icon_and_color(&sel.category);
+    let is_spiking = app.is_app_spiking(&sel);
 
     let show_procs = !app.selected_app_procs.is_empty() && inner.height >= 18;
     let sections = if show_procs {
@@ -88,6 +90,62 @@ pub(super) fn draw_app_inspector(f: &mut Frame, app: &AppUi, area: Rect, is_moda
     let bar = make_usage_bar(sel.share_of_drain_pct, 16);
     let bg_pct = (sel.battery_pct - sel.focused_battery_pct).max(0.0);
 
+    let status_badge = if sel.is_focused {
+        Span::styled(
+            " 🎯 FOCUSED",
+            Style::default()
+                .fg(Color::LightGreen)
+                .add_modifier(Modifier::BOLD),
+        )
+    } else if is_spiking {
+        Span::styled(
+            " 🔥 Spike",
+            Style::default()
+                .fg(Color::LightRed)
+                .add_modifier(Modifier::BOLD),
+        )
+    } else if sel.is_frozen {
+        Span::styled(
+            " ❄ FROZEN",
+            Style::default()
+                .fg(Color::LightCyan)
+                .add_modifier(Modifier::BOLD),
+        )
+    } else {
+        Span::raw("")
+    };
+
+    let z_label = if sel.is_frozen {
+        "[z] Resume  "
+    } else {
+        "[z] Freeze  "
+    };
+    let w_label = if is_app_whitelisted(&app.autopilot_config, &sel.app_name) {
+        "[w] Unwhitelist  "
+    } else {
+        "[w] Whitelist  "
+    };
+    let x_label = "[x] Stop";
+
+    let live_power_text = if is_spiking {
+        format!(
+            "{:.2} W  (Peak: {:.2} W · 🔥 BG SPIKE)",
+            sel.live_power_w, sel.peak_power_w
+        )
+    } else {
+        format!(
+            "{:.2} W  (Peak: {:.2} W · {})",
+            sel.live_power_w, sel.peak_power_w, sel.confidence
+        )
+    };
+    let live_power_style = if is_spiking {
+        Style::default()
+            .fg(Color::LightRed)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(Color::LightGreen)
+    };
+
     let items = vec![
         ListItem::new(Line::from(vec![
             Span::styled(
@@ -100,16 +158,7 @@ pub(super) fn draw_app_inspector(f: &mut Frame, app: &AppUi, area: Rect, is_moda
                 format!("[{}]", sel.category),
                 Style::default().fg(cat_color),
             ),
-            if sel.is_focused {
-                Span::styled(
-                    " 🎯 FOCUSED",
-                    Style::default()
-                        .fg(Color::LightGreen)
-                        .add_modifier(Modifier::BOLD),
-                )
-            } else {
-                Span::raw("")
-            },
+            status_badge,
         ])),
         ListItem::new(Line::from("")),
         ListItem::new(Line::from(vec![
@@ -147,13 +196,7 @@ pub(super) fn draw_app_inspector(f: &mut Frame, app: &AppUi, area: Rect, is_moda
         ])),
         ListItem::new(Line::from(vec![
             Span::styled(" Live Power:     ", Style::default().fg(Color::Gray)),
-            Span::styled(
-                format!(
-                    "{:.2} W  (Peak: {:.2} W · {})",
-                    sel.live_power_w, sel.peak_power_w, sel.confidence
-                ),
-                Style::default().fg(Color::LightGreen),
-            ),
+            Span::styled(live_power_text, live_power_style),
         ])),
         ListItem::new(Line::from(vec![
             Span::styled(" Live Load:      ", Style::default().fg(Color::Gray)),
@@ -209,27 +252,35 @@ pub(super) fn draw_app_inspector(f: &mut Frame, app: &AppUi, area: Rect, is_moda
         ListItem::new(Line::from(vec![
             Span::styled(" App Controls:   ", Style::default().fg(Color::Gray)),
             Span::styled(
-                if sel.is_frozen {
-                    "[z] Resume  "
-                } else {
-                    "[z] Freeze  "
-                },
+                z_label,
                 Style::default().fg(Color::LightCyan).add_modifier(Modifier::BOLD),
             ),
             Span::styled(
-                if is_app_whitelisted(&app.autopilot_config, &sel.app_name) {
-                    "[w] Unwhitelist  "
-                } else {
-                    "[w] Whitelist  "
-                },
+                w_label,
                 Style::default().fg(Color::LightGreen).add_modifier(Modifier::BOLD),
             ),
             Span::styled(
-                "[x] Stop",
+                x_label,
                 Style::default().fg(Color::LightRed).add_modifier(Modifier::BOLD),
             ),
         ])),
     ];
+
+    app.details_action_rects.clear();
+    if sections[0].height > 12 {
+        let ctrl_y = sections[0].y.saturating_add(12);
+        let right = sections[0].x.saturating_add(sections[0].width);
+        let mut x = sections[0].x.saturating_add(17);
+        for (lbl, ch) in [(z_label, 'z'), (w_label, 'w'), (x_label, 'x')] {
+            let w = lbl.trim_end().chars().count() as u16;
+            let clamped = w.min(right.saturating_sub(x));
+            if clamped > 0 {
+                app.details_action_rects
+                    .push((Rect::new(x, ctrl_y, clamped, 1), ch));
+            }
+            x = x.saturating_add(lbl.chars().count() as u16);
+        }
+    }
 
     f.render_widget(List::new(items), sections[0]);
 
@@ -296,10 +347,11 @@ pub(super) fn draw_app_inspector(f: &mut Frame, app: &AppUi, area: Rect, is_moda
 }
 
 
-pub(super) fn draw_optimizer_modal(f: &mut Frame, app: &AppUi, area: Rect) {
+pub(super) fn draw_optimizer_modal(f: &mut Frame, app: &mut AppUi, area: Rect) {
     let Some((targets, sel_idx)) = &app.optimizer_modal else {
         return;
     };
+    let sel_idx = *sel_idx;
 
     let popup_width = area.width.saturating_sub(8).min(96);
     let popup_height = area.height.saturating_sub(4).min(24);
@@ -309,6 +361,7 @@ pub(super) fn draw_optimizer_modal(f: &mut Frame, app: &AppUi, area: Rect) {
         width: popup_width,
         height: popup_height,
     };
+    app.modal_area = popup_area;
 
     f.render_widget(Clear, popup_area);
 
@@ -338,6 +391,7 @@ pub(super) fn draw_optimizer_modal(f: &mut Frame, app: &AppUi, area: Rect) {
             Constraint::Length(2),
         ])
         .split(inner);
+    app.modal_list_area = chunks[1];
 
     let total_sel_watts: f64 = targets
         .iter()
@@ -374,6 +428,7 @@ pub(super) fn draw_optimizer_modal(f: &mut Frame, app: &AppUi, area: Rect) {
     f.render_widget(Paragraph::new(header_line), chunks[0]);
 
     if targets.is_empty() {
+        app.optimizer_list_state.select(None);
         f.render_widget(
             Paragraph::new(" ✨ Your system is already clean! No unused background hogs detected.")
                 .style(Style::default().fg(Color::LightGreen)),
@@ -385,7 +440,7 @@ pub(super) fn draw_optimizer_modal(f: &mut Frame, app: &AppUi, area: Rect) {
             .enumerate()
             .map(|(i, t)| {
                 let check = if t.selected { "[✓]" } else { "[ ]" };
-                let is_curr = i == *sel_idx;
+                let is_curr = i == sel_idx;
                 let bg = if is_curr {
                     Color::Rgb(42, 54, 72)
                 } else {
@@ -431,28 +486,57 @@ pub(super) fn draw_optimizer_modal(f: &mut Frame, app: &AppUi, area: Rect) {
             })
             .collect();
 
-        f.render_widget(List::new(items), chunks[1]);
+        app.optimizer_list_state
+            .select(Some(sel_idx.min(items.len() - 1)));
+        f.render_stateful_widget(List::new(items), chunks[1], &mut app.optimizer_list_state);
     }
+
+    let run_prefix = " Enter / o";
+    let run_suffix = ": Optimize Selected Now   ";
+    let toggle_part = "Space: Toggle Item   a: Select/Deselect All   ";
+    let cancel_prefix = "Esc";
+    let cancel_suffix = ": Cancel";
+    let run_w = (run_prefix.len() + run_suffix.trim_end().len()) as u16;
+    let cancel_x = chunks[2]
+        .x
+        .saturating_add((run_prefix.len() + run_suffix.len() + toggle_part.len()) as u16);
+    let cancel_w = (cancel_prefix.len() + cancel_suffix.len()) as u16;
+    let right_edge = chunks[2].x.saturating_add(chunks[2].width);
+    app.optimizer_run_area = Rect::new(
+        chunks[2].x,
+        chunks[2].y,
+        run_w.min(chunks[2].width),
+        1,
+    );
+    app.optimizer_cancel_area = Rect::new(
+        cancel_x.min(right_edge),
+        chunks[2].y,
+        cancel_w.min(right_edge.saturating_sub(cancel_x)),
+        1,
+    );
 
     let help_line = Line::from(vec![
         Span::styled(
-            " Enter / o",
+            run_prefix,
             Style::default()
                 .fg(Color::LightGreen)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::styled(": Optimize Selected Now   ", Style::default().fg(Color::White)),
+        Span::styled(run_suffix, Style::default().fg(Color::White)),
         Span::styled("Space", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
         Span::styled(": Toggle Item   ", Style::default().fg(Color::Gray)),
         Span::styled("a", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
         Span::styled(": Select/Deselect All   ", Style::default().fg(Color::Gray)),
-        Span::styled("Esc", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
-        Span::styled(": Cancel", Style::default().fg(Color::Gray)),
+        Span::styled(
+            cancel_prefix,
+            Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(cancel_suffix, Style::default().fg(Color::Gray)),
     ]);
     f.render_widget(Paragraph::new(help_line), chunks[2]);
 }
 
-pub(super) fn draw_autopilot_modal(f: &mut Frame, app: &AppUi, area: Rect) {
+pub(super) fn draw_autopilot_modal(f: &mut Frame, app: &mut AppUi, area: Rect) {
     let Some(sel_idx) = app.autopilot_modal else {
         return;
     };
@@ -465,6 +549,7 @@ pub(super) fn draw_autopilot_modal(f: &mut Frame, app: &AppUi, area: Rect) {
         width: popup_width,
         height: popup_height,
     };
+    app.modal_area = popup_area;
 
     f.render_widget(Clear, popup_area);
 
@@ -497,6 +582,7 @@ pub(super) fn draw_autopilot_modal(f: &mut Frame, app: &AppUi, area: Rect) {
             Constraint::Length(1),
         ])
         .split(inner);
+    app.modal_list_area = chunks[1];
 
     let cfg_path_line = Line::from(vec![
         Span::styled(" Config: ", Style::default().fg(Color::Gray)),
@@ -589,7 +675,13 @@ pub(super) fn draw_autopilot_modal(f: &mut Frame, app: &AppUi, area: Rect) {
             ]))
         })
         .collect();
-    f.render_widget(List::new(rule_items), chunks[1]);
+    app.autopilot_modal_list_state
+        .select(Some(sel_idx.min(rules.len() - 1)));
+    f.render_stateful_widget(
+        List::new(rule_items),
+        chunks[1],
+        &mut app.autopilot_modal_list_state,
+    );
 
     let bottom_cols = Layout::default()
         .direction(Direction::Horizontal)
@@ -658,7 +750,7 @@ pub(super) fn draw_autopilot_modal(f: &mut Frame, app: &AppUi, area: Rect) {
     let help_line = Line::from(vec![
         Span::styled(" ↑/↓", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
         Span::styled(": Select Rule   ", Style::default().fg(Color::Gray)),
-        Span::styled("←/→/Space", Style::default().fg(Color::LightGreen).add_modifier(Modifier::BOLD)),
+        Span::styled("←/→/Space/Click", Style::default().fg(Color::LightGreen).add_modifier(Modifier::BOLD)),
         Span::styled(": Adjust / Toggle (auto-saved)   ", Style::default().fg(Color::Gray)),
         Span::styled("Esc/A", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
         Span::styled(": Close", Style::default().fg(Color::Gray)),
@@ -666,9 +758,8 @@ pub(super) fn draw_autopilot_modal(f: &mut Frame, app: &AppUi, area: Rect) {
     f.render_widget(Paragraph::new(help_line), chunks[3]);
 }
 
-
-pub(super) fn draw_confirm_stop_modal(f: &mut Frame, app: &AppUi, area: Rect) {
-    let Some(target_app) = &app.confirm_stop_app else {
+pub(super) fn draw_confirm_stop_modal(f: &mut Frame, app: &mut AppUi, area: Rect) {
+    let Some(target_app) = app.confirm_stop_app.clone() else {
         return;
     };
     let popup_width = area.width.saturating_sub(8).min(64);
@@ -679,6 +770,7 @@ pub(super) fn draw_confirm_stop_modal(f: &mut Frame, app: &AppUi, area: Rect) {
         width: popup_width,
         height: popup_height,
     };
+    app.modal_area = popup_area;
     f.render_widget(Clear, popup_area);
     let block = Block::default()
         .borders(Borders::ALL)
@@ -691,22 +783,41 @@ pub(super) fn draw_confirm_stop_modal(f: &mut Frame, app: &AppUi, area: Rect) {
     let inner = block.inner(popup_area);
     f.render_widget(block, popup_area);
 
+    let yes_prefix = " [y / Enter]";
+    let yes_suffix = ": Confirm Stop    ";
+    let no_prefix = "[n / Esc]";
+    let no_suffix = ": Cancel";
+    if inner.height > 3 {
+        let btn_y = inner.y.saturating_add(3);
+        let right_edge = inner.x.saturating_add(inner.width);
+        let yes_w = (yes_prefix.len() + yes_suffix.trim_end().len()) as u16;
+        let no_x = inner.x.saturating_add((yes_prefix.len() + yes_suffix.len()) as u16);
+        let no_w = (no_prefix.len() + no_suffix.len()) as u16;
+        app.confirm_yes_area = Rect::new(inner.x, btn_y, yes_w.min(inner.width), 1);
+        app.confirm_no_area = Rect::new(
+            no_x.min(right_edge),
+            btn_y,
+            no_w.min(right_edge.saturating_sub(no_x)),
+            1,
+        );
+    }
+
     let lines = vec![
         Line::from(""),
         Line::from(vec![
             Span::styled(" Stop ", Style::default().fg(Color::White)),
             Span::styled(
-                target_app.as_str(),
+                target_app,
                 Style::default().fg(Color::LightYellow).add_modifier(Modifier::BOLD),
             ),
             Span::styled("? Unsaved work may be lost.", Style::default().fg(Color::White)),
         ]),
         Line::from(""),
         Line::from(vec![
-            Span::styled(" [y / Enter]", Style::default().fg(Color::LightRed).add_modifier(Modifier::BOLD)),
-            Span::styled(": Confirm Stop    ", Style::default().fg(Color::Gray)),
-            Span::styled("[n / Esc]", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
-            Span::styled(": Cancel", Style::default().fg(Color::Gray)),
+            Span::styled(yes_prefix, Style::default().fg(Color::LightRed).add_modifier(Modifier::BOLD)),
+            Span::styled(yes_suffix, Style::default().fg(Color::Gray)),
+            Span::styled(no_prefix, Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+            Span::styled(no_suffix, Style::default().fg(Color::Gray)),
         ]),
     ];
     f.render_widget(Paragraph::new(lines), inner);

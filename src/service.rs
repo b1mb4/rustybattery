@@ -10,14 +10,40 @@ use std::env;
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::Once;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
+static SIGNAL_PIPE_INIT: Once = Once::new();
+static SIGNAL_PIPE_READ_FD: AtomicI32 = AtomicI32::new(-1);
+static SIGNAL_PIPE_WRITE_FD: AtomicI32 = AtomicI32::new(-1);
+
+fn ensure_signal_pipe() -> Option<libc::c_int> {
+    SIGNAL_PIPE_INIT.call_once(|| {
+        let mut fds = [-1 as libc::c_int; 2];
+        // SAFETY: `fds` is a valid 2-element array for `pipe2`.
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } == 0 {
+            SIGNAL_PIPE_READ_FD.store(fds[0], Ordering::Release);
+            SIGNAL_PIPE_WRITE_FD.store(fds[1], Ordering::Release);
+        }
+    });
+    let rfd = SIGNAL_PIPE_READ_FD.load(Ordering::Acquire);
+    (rfd >= 0).then_some(rfd)
+}
+
+fn wake_signal_pipe_fd(wfd: libc::c_int) {
+    if wfd >= 0 {
+        let byte: u8 = 1;
+        // SAFETY: `libc::write` is async-signal-safe and `wfd` is `O_NONBLOCK`.
+        let _ = unsafe { libc::write(wfd, std::ptr::from_ref(&byte).cast::<libc::c_void>(), 1) };
+    }
+}
 
 extern "C" fn handle_shutdown_signal(_sig: libc::c_int) {
     STOP_REQUESTED.store(true, Ordering::SeqCst);
+    wake_signal_pipe_fd(SIGNAL_PIPE_WRITE_FD.load(Ordering::Acquire));
 }
 
 pub fn is_stop_requested() -> bool {
@@ -25,6 +51,7 @@ pub fn is_stop_requested() -> bool {
 }
 
 pub fn install_signal_handlers() {
+    let _ = ensure_signal_pipe();
     let handler = handle_shutdown_signal as *const () as libc::sighandler_t;
     unsafe {
         libc::signal(libc::SIGTERM, handler);
@@ -149,13 +176,18 @@ pub fn is_daemon_active(db: &Database) -> bool {
 }
 
 /// Computes the adaptive daemon sampling interval: slows down to 3x (15–60s) when plugged in
-/// at >=99% (not discharging) or when the screen is off, cutting idle wakeups and CPU use.
+/// and at its charge ceiling (`Full`, `NotCharging`, or within 1% of `charge_limit_pct`/100%),
+/// or when the screen is off, cutting idle wakeups and CPU use.
 pub fn compute_adaptive_interval_secs(
     base_secs: u64,
     snap: &crate::battery::BatterySnapshot,
 ) -> u64 {
     let base = base_secs.clamp(2, 60);
-    let ac_full_idle = snap.ac_online && !snap.status.is_discharging() && snap.capacity_pct >= 99.0;
+    let ac_full_idle = snap.ac_online
+        && !snap.status.is_discharging()
+        && (snap.status == crate::battery::BatteryStatus::Full
+            || snap.status == crate::battery::BatteryStatus::NotCharging
+            || snap.capacity_pct >= snap.charge_limit_pct.unwrap_or(100).saturating_sub(1) as f64);
     if !snap.screen_on || ac_full_idle {
         base.saturating_mul(3).clamp(15, 60)
     } else {
@@ -163,18 +195,113 @@ pub fn compute_adaptive_interval_secs(
     }
 }
 
+/// Returns `true` when an active temporary charge-limit top-up (`--temp`) should be
+/// automatically restored back to `restore_pct`.
+pub fn should_restore_temp_charge_limit(
+    snap: &crate::battery::BatterySnapshot,
+    temp_target: u8,
+    restore_pct: u8,
+) -> bool {
+    if !(20..=100).contains(&temp_target) || !(20..=100).contains(&restore_pct) {
+        return false;
+    }
+    if snap.status == crate::battery::BatteryStatus::Full || snap.status.is_discharging() {
+        return true;
+    }
+    let reach_threshold = temp_target.saturating_sub(1) as f64;
+    snap.capacity_pct >= reach_threshold
+}
+
+#[derive(Debug)]
+pub enum TempChargeLimitRestoreOutcome {
+    None,
+    Restored {
+        state: crate::report::TempChargeLimitState,
+        detail: String,
+    },
+    Failed {
+        state: crate::report::TempChargeLimitState,
+        error: anyhow::Error,
+    },
+}
+
+/// Checks if a temporary charge-limit top-up is active and ready to restore, invoking `apply_fn`
+/// and clearing SQLite `meta` keys **only** after restoration succeeds.
+pub fn evaluate_temp_charge_limit_restore_with<F>(
+    db: &Database,
+    snap: &crate::battery::BatterySnapshot,
+    apply_fn: F,
+) -> TempChargeLimitRestoreOutcome
+where
+    F: FnOnce(u8) -> Result<String>,
+{
+    let Some(state) = crate::report::get_active_temp_charge_limit(db) else {
+        return TempChargeLimitRestoreOutcome::None;
+    };
+    if !should_restore_temp_charge_limit(snap, state.temp_target_pct, state.restore_pct) {
+        return TempChargeLimitRestoreOutcome::None;
+    }
+    match apply_fn(state.restore_pct) {
+        Ok(detail) => {
+            let _ = crate::report::clear_temp_charge_limit_meta(db);
+            TempChargeLimitRestoreOutcome::Restored { state, detail }
+        }
+        Err(error) => TempChargeLimitRestoreOutcome::Failed { state, error },
+    }
+}
+
 pub fn is_service_file_installed() -> bool {
     systemd_unit_path().exists()
 }
 
-fn interruptible_sleep(total: Duration) {
-    let step = Duration::from_millis(250);
-    let mut elapsed = Duration::ZERO;
-    while elapsed < total && !STOP_REQUESTED.load(Ordering::SeqCst) {
-        let rem = total.saturating_sub(elapsed).min(step);
-        thread::sleep(rem);
-        elapsed += rem;
+fn interruptible_sleep_on_pipe(total: Duration, rfd: Option<libc::c_int>, stop: &AtomicBool) {
+    if total.is_zero() || stop.load(Ordering::SeqCst) {
+        return;
     }
+    let Some(fd) = rfd else {
+        let step = Duration::from_millis(250);
+        let mut elapsed = Duration::ZERO;
+        while elapsed < total && !stop.load(Ordering::SeqCst) {
+            let rem = total.saturating_sub(elapsed).min(step);
+            thread::sleep(rem);
+            elapsed += rem;
+        }
+        return;
+    };
+
+    let deadline = Instant::now() + total;
+    while !stop.load(Ordering::SeqCst) {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            break;
+        }
+        let timeout_ms = rem.as_millis().clamp(1, i32::MAX as u128) as libc::c_int;
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `pfd` points to a valid `libc::pollfd` entry.
+        let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+        if rc == 0 {
+            break;
+        }
+        if rc > 0 && (pfd.revents & libc::POLLIN) != 0 {
+            if stop.load(Ordering::SeqCst) {
+                // Keep the wakeup byte unread so any other thread polling `fd` also wakes immediately.
+                break;
+            }
+            let mut buf = [0u8; 64];
+            // SAFETY: `fd` is `O_NONBLOCK` and `buf` is valid writable memory.
+            while unsafe { libc::read(fd, buf.as_mut_ptr().cast::<libc::c_void>(), buf.len()) }
+                > 0
+            {}
+        }
+    }
+}
+
+fn interruptible_sleep(total: Duration) {
+    interruptible_sleep_on_pipe(total, ensure_signal_pipe(), &STOP_REQUESTED);
 }
 
 /// Runs the continuous background collector daemon.
@@ -207,6 +334,7 @@ pub fn run_daemon(interval_secs: u64) -> Result<()> {
     let mut pending_deltas: Vec<(i64, Vec<crate::apps::AppDeltaUsage>)> = Vec::new();
     let mut last_flush_ts: i64 = 0;
     let mut last_checkpoint_ts: i64 = chrono::Utc::now().timestamp();
+    let mut last_temp_restore_err_ts: i64 = 0;
 
     println!(
         "rustybattery daemon started (sampling every {}s, adaptive idle & 30s batched writes -> {})",
@@ -289,6 +417,47 @@ pub fn run_daemon(interval_secs: u64) -> Result<()> {
             notif_monitor.evaluate_budgets(&db, &snap);
             notif_monitor.evaluate_anomalies(&db, &snap, &deltas);
             autopilot.evaluate(&db, &snap, &deltas);
+
+            if last_temp_restore_err_ts == 0 || now - last_temp_restore_err_ts >= 60 {
+                match evaluate_temp_charge_limit_restore_with(
+                    &db,
+                    &snap,
+                    crate::report::apply_charge_limit_pct,
+                ) {
+                    TempChargeLimitRestoreOutcome::None => {}
+                    TempChargeLimitRestoreOutcome::Restored { state, detail } => {
+                        last_temp_restore_err_ts = 0;
+                        let reason = if snap.status.is_discharging() {
+                            format!("unplugged at {:.0}%", snap.capacity_pct)
+                        } else {
+                            format!("reached {:.0}%", snap.capacity_pct)
+                        };
+                        println!(
+                            "✔ Auto-restored charge limit from {}% to {}% ({reason}; {detail})",
+                            state.temp_target_pct, state.restore_pct
+                        );
+                        if crate::autopilot::load_autopilot_config().notifications_enabled {
+                            let _ = crate::statusbar::send_desktop_notification(
+                                "🔋 Charge Limit Restored",
+                                &format!(
+                                    "Temporary top-up ({}%) ended ({reason}) — restored battery charge limit to {}%.",
+                                    state.temp_target_pct, state.restore_pct
+                                ),
+                                "normal",
+                                "battery-full-charged",
+                            );
+                        }
+                    }
+                    TempChargeLimitRestoreOutcome::Failed { state, error } => {
+                        last_temp_restore_err_ts = now;
+                        eprintln!(
+                            "⚠ Failed to auto-restore charge limit to {}% (keeping top-up active for retry): {error:#}",
+                            state.restore_pct
+                        );
+                    }
+                }
+            }
+
             prev_snap = Some(snap);
         }
     }
@@ -574,15 +743,182 @@ mod tests {
         // Screen off -> slows to 15s
         snap.screen_on = false;
         assert_eq!(compute_adaptive_interval_secs(5, &snap), 15);
-        // Screen on + AC charging at 80% -> stays 5s
+        // Screen on + AC charging at 80% with no charge limit -> stays 5s
         snap.screen_on = true;
         snap.ac_online = true;
         snap.status = crate::battery::BatteryStatus::Charging;
         snap.capacity_pct = 80.0;
+        snap.charge_limit_pct = None;
         assert_eq!(compute_adaptive_interval_secs(5, &snap), 5);
+        // Screen on + AC charging at 70% with 80% charge limit -> stays 5s
+        snap.charge_limit_pct = Some(80);
+        snap.capacity_pct = 70.0;
+        assert_eq!(compute_adaptive_interval_secs(5, &snap), 5);
+        // Screen on + AC at 79% (within 1% of 80% charge limit) -> slows to 15s
+        snap.capacity_pct = 79.0;
+        assert_eq!(compute_adaptive_interval_secs(5, &snap), 15);
+        // Screen on + AC NotCharging at 80% -> slows to 15s
+        snap.status = crate::battery::BatteryStatus::NotCharging;
+        snap.capacity_pct = 80.0;
+        assert_eq!(compute_adaptive_interval_secs(5, &snap), 15);
         // Screen on + AC at 100% Full -> slows to 15s
+        snap.charge_limit_pct = None;
         snap.status = crate::battery::BatteryStatus::Full;
         snap.capacity_pct = 100.0;
         assert_eq!(compute_adaptive_interval_secs(5, &snap), 15);
+    }
+
+    fn test_battery_snap(
+        status: crate::battery::BatteryStatus,
+        capacity_pct: f64,
+        ac_online: bool,
+    ) -> crate::battery::BatterySnapshot {
+        crate::battery::BatterySnapshot {
+            timestamp: 1_700_000_000,
+            device_name: "BAT0".to_string(),
+            manufacturer: "Test".to_string(),
+            model_name: "Test".to_string(),
+            technology: "Li-ion".to_string(),
+            capacity_pct,
+            capacity_int: capacity_pct.round().clamp(0.0, 100.0) as u8,
+            status,
+            power_w: 15.0,
+            energy_now_wh: 60.0 * (capacity_pct / 100.0),
+            energy_full_wh: 60.0,
+            energy_design_wh: 60.0,
+            health_pct: 100.0,
+            voltage_v: 12.0,
+            cycle_count: 10,
+            ac_online,
+            time_remaining_mins: Some(60),
+            screen_on: true,
+            boot_id: "b1".to_string(),
+            suspended_total_secs: 0.0,
+            charge_limit_pct: Some(100),
+            hardware: Default::default(),
+        }
+    }
+
+    #[test]
+    fn should_restore_temp_charge_limit_covers_all_transitions() {
+        use crate::battery::BatteryStatus;
+
+        // Charging below target (85% < 99%) -> do NOT restore yet
+        let charging_low = test_battery_snap(BatteryStatus::Charging, 85.0, true);
+        assert!(!should_restore_temp_charge_limit(&charging_low, 100, 80));
+
+        // Still just below target threshold (98.5% < 99%) -> wait
+        let charging_near = test_battery_snap(BatteryStatus::Charging, 98.5, true);
+        assert!(!should_restore_temp_charge_limit(&charging_near, 100, 80));
+
+        // Reached target threshold (99.0% >= (100 - 1).max(90)) -> restore
+        let reached_100 = test_battery_snap(BatteryStatus::Charging, 99.0, true);
+        assert!(should_restore_temp_charge_limit(&reached_100, 100, 80));
+
+        // Lower target (95% -> threshold 94%)
+        let below_95 = test_battery_snap(BatteryStatus::Charging, 93.0, true);
+        assert!(!should_restore_temp_charge_limit(&below_95, 95, 80));
+        let reached_95 = test_battery_snap(BatteryStatus::NotCharging, 94.0, true);
+        assert!(should_restore_temp_charge_limit(&reached_95, 95, 80));
+
+        // Sub-90% target (e.g. --temp 85 from 60% -> threshold 84%)
+        let below_85 = test_battery_snap(BatteryStatus::Charging, 83.0, true);
+        assert!(!should_restore_temp_charge_limit(&below_85, 85, 60));
+        let reached_85 = test_battery_snap(BatteryStatus::Charging, 84.0, true);
+        assert!(should_restore_temp_charge_limit(&reached_85, 85, 60));
+
+        // Status Full -> always restore even if reported pct is lower
+        let full = test_battery_snap(BatteryStatus::Full, 96.0, true);
+        assert!(should_restore_temp_charge_limit(&full, 100, 80));
+
+        // Unplugged / Discharging -> always restore immediately
+        let unplugged = test_battery_snap(BatteryStatus::Discharging, 84.0, false);
+        assert!(should_restore_temp_charge_limit(&unplugged, 100, 80));
+
+        // Invalid out-of-range meta values -> never restore
+        assert!(!should_restore_temp_charge_limit(&full, 10, 80));
+        assert!(!should_restore_temp_charge_limit(&full, 100, 10));
+    }
+
+    #[test]
+    fn daemon_temp_restore_clears_meta_only_after_success() {
+        use crate::battery::BatteryStatus;
+        let db = Database::open_in_memory().unwrap();
+        crate::report::set_temp_charge_limit_meta(&db, 100, 80).unwrap();
+
+        // 1. Charging at 85% -> no restore attempted, meta intact
+        let charging = test_battery_snap(BatteryStatus::Charging, 85.0, true);
+        let outcome = evaluate_temp_charge_limit_restore_with(&db, &charging, |_| {
+            panic!("should not invoke apply_fn while charging below target");
+        });
+        assert!(matches!(outcome, TempChargeLimitRestoreOutcome::None));
+        assert!(crate::report::get_active_temp_charge_limit(&db).is_some());
+
+        // 2. Reached Full, but apply fails -> Failed, meta MUST stay intact
+        let full = test_battery_snap(BatteryStatus::Full, 100.0, true);
+        let outcome = evaluate_temp_charge_limit_restore_with(&db, &full, |_| {
+            anyhow::bail!("sysfs permission denied")
+        });
+        assert!(matches!(outcome, TempChargeLimitRestoreOutcome::Failed { .. }));
+        assert_eq!(
+            crate::report::get_active_temp_charge_limit(&db),
+            Some(crate::report::TempChargeLimitState {
+                temp_target_pct: 100,
+                restore_pct: 80,
+            })
+        );
+
+        // 3. Retry succeeds -> Restored(80%), meta cleared
+        let mut applied_pct = 0u8;
+        let outcome = evaluate_temp_charge_limit_restore_with(&db, &full, |pct| {
+            applied_pct = pct;
+            Ok(format!("BAT0={pct}% (sysfs)"))
+        });
+        assert!(matches!(
+            outcome,
+            TempChargeLimitRestoreOutcome::Restored { .. }
+        ));
+        assert_eq!(applied_pct, 80);
+        assert_eq!(crate::report::get_active_temp_charge_limit(&db), None);
+    }
+
+    #[test]
+    fn signal_pipe_interruptible_sleep_wakes_instantly_and_times_out_cleanly() {
+        use std::sync::Arc;
+
+        let mut fds = [-1 as libc::c_int; 2];
+        let rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) };
+        assert_eq!(rc, 0, "pipe2 should succeed");
+        let (rfd, wfd) = (fds[0], fds[1]);
+
+        let stop = Arc::new(AtomicBool::new(false));
+
+        // 1. Short normal timeout returns cleanly when not interrupted
+        let t0 = Instant::now();
+        interruptible_sleep_on_pipe(Duration::from_millis(25), Some(rfd), &stop);
+        assert!(t0.elapsed() >= Duration::from_millis(15));
+
+        // 2. Long sleep (5s) wakes up promptly (<500ms) when stop flag + pipe byte are written
+        let stop_bg = Arc::clone(&stop);
+        let waker = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(30));
+            stop_bg.store(true, Ordering::SeqCst);
+            wake_signal_pipe_fd(wfd);
+        });
+
+        let t1 = Instant::now();
+        interruptible_sleep_on_pipe(Duration::from_secs(5), Some(rfd), &stop);
+        let elapsed = t1.elapsed();
+        let _ = waker.join();
+
+        unsafe {
+            libc::close(rfd);
+            libc::close(wfd);
+        }
+
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "expected instant signal-pipe wakeup, took {elapsed:?}"
+        );
     }
 }

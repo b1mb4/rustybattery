@@ -202,6 +202,7 @@ mod tests {
             prev_monotonic_s: 100.0,
             prev_suspended_s: 0.0,
             prev_rapl_packages: Vec::new(),
+            dri_fd_cache: DriFdCache::new(),
             max_dt_secs: 45.0,
         };
 
@@ -235,6 +236,7 @@ mod tests {
             prev_monotonic_s: 100.0,
             prev_suspended_s: 0.0,
             prev_rapl_packages: Vec::new(),
+            dri_fd_cache: DriFdCache::new(),
             max_dt_secs: 45.0,
         };
 
@@ -284,6 +286,7 @@ mod tests {
             prev_monotonic_s: 0.0,
             prev_suspended_s: 0.0,
             prev_rapl_packages: Vec::new(),
+            dri_fd_cache: DriFdCache::new(),
             max_dt_secs: 45.0,
         };
 
@@ -324,6 +327,7 @@ mod tests {
             prev_monotonic_s: 10.0,
             prev_suspended_s: 0.0,
             prev_rapl_packages: Vec::new(),
+            dri_fd_cache: DriFdCache::new(),
             max_dt_secs: 45.0,
         };
         let mut next = HashMap::new();
@@ -472,6 +476,7 @@ match = "substring"
                     prev_monotonic_s: 0.0,
                     prev_suspended_s: 0.0,
                     prev_rapl_packages: Vec::new(),
+                    dri_fd_cache: DriFdCache::new(),
                     max_dt_secs: 45.0,
                 };
                 let mut next = HashMap::new();
@@ -612,5 +617,204 @@ drm-engine-compute:\t1039798530 ns
             let (_, cat) = normalize_cgroup_unit_with_rules(unit, "app", &[]).unwrap();
             assert_eq!(cat, "Desktop UI", "expected Desktop UI for {unit}");
         }
+    }
+
+    #[test]
+    fn display_managers_classify_as_system() {
+        let units = [
+            "gdm.service",
+            "gdm-session-worker",
+            "gdm-wayland-session",
+            "gdm-x-session",
+            "sddm.service",
+            "lightdm.service",
+            "greetd.service",
+        ];
+        for unit in units {
+            let (name, cat) = normalize_cgroup_unit_with_rules(unit, "system", &[]).unwrap();
+            assert_eq!(name, "Display Manager", "unexpected name for {unit}");
+            assert_eq!(cat, "System", "unexpected category for {unit}");
+        }
+    }
+
+    #[test]
+    fn dri_fd_cache_hits_expires_rescans_on_enoent_and_prunes() {
+        use std::os::unix::fs::symlink;
+        use std::time::{Duration, Instant};
+
+        let uniq = format!(
+            "rb_dricache_{}_{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        );
+        let proc_root = std::env::temp_dir().join(uniq);
+        let fd_dir = proc_root.join("4242/fd");
+        let fdinfo_dir = proc_root.join("4242/fdinfo");
+        std::fs::create_dir_all(&fd_dir).unwrap();
+        std::fs::create_dir_all(&fdinfo_dir).unwrap();
+
+        symlink("/dev/dri/renderD128", fd_dir.join("7")).unwrap();
+        symlink("/dev/null", fd_dir.join("3")).unwrap();
+        std::fs::write(
+            fdinfo_dir.join("7"),
+            "drm-driver:\tamdgpu\ndrm-client-id:\t9\ndrm-engine-gfx:\t5000000 ns\n",
+        )
+        .unwrap();
+
+        let mut cache = DriFdCache::new();
+        let t0 = Instant::now();
+        let mut seen = HashSet::new();
+
+        // First call: cold miss -> scans fd dir and caches [7]
+        let ns1 = attribution::read_pid_gpu_ns_in(&proc_root, 4242, t0, &mut cache, &mut seen);
+        assert_eq!(ns1, 5_000_000);
+        assert_eq!(cache.get_cached(4242, t0), Some(&[7u32][..]));
+
+        // Remove fd/7 symlink while keeping fdinfo/7 updated -> cache hit (< 30s) must NOT rescan fd/
+        std::fs::remove_file(fd_dir.join("7")).unwrap();
+        std::fs::write(
+            fdinfo_dir.join("7"),
+            "drm-driver:\tamdgpu\ndrm-client-id:\t9\ndrm-engine-gfx:\t9000000 ns\n",
+        )
+        .unwrap();
+        seen.clear();
+        let t1 = t0 + Duration::from_secs(10);
+        let ns2 = attribution::read_pid_gpu_ns_in(&proc_root, 4242, t1, &mut cache, &mut seen);
+        assert_eq!(ns2, 9_000_000);
+
+        // Remove fdinfo/7 and add new fd/12 -> ENOENT triggers rescan and updates cache to [12]
+        std::fs::remove_file(fdinfo_dir.join("7")).unwrap();
+        symlink("/dev/dri/renderD128", fd_dir.join("12")).unwrap();
+        std::fs::write(
+            fdinfo_dir.join("12"),
+            "drm-driver:\tamdgpu\ndrm-client-id:\t10\ndrm-engine-gfx:\t12000000 ns\n",
+        )
+        .unwrap();
+        seen.clear();
+        let ns3 = attribution::read_pid_gpu_ns_in(&proc_root, 4242, t1, &mut cache, &mut seen);
+        assert_eq!(ns3, 12_000_000);
+        assert_eq!(cache.get_cached(4242, t1), Some(&[12u32][..]));
+
+        // Expiry after >= 30s TTL
+        let t_expired = t1 + Duration::from_secs(31);
+        assert!(cache.get_cached(4242, t_expired).is_none());
+
+        // Pruning drops dead and expired PIDs
+        cache.insert(9999, t_expired, Vec::new());
+        let mut active = HashSet::new();
+        active.insert(9999);
+        cache.prune(&active, t_expired);
+        assert_eq!(cache.len(), 1);
+        assert!(cache.get_cached(9999, t_expired).is_some());
+        assert!(cache.get_cached(4242, t_expired).is_none());
+
+        let _ = std::fs::remove_dir_all(&proc_root);
+    }
+
+    #[test]
+    fn soc_idle_floor_splits_measured_idle_and_preserves_energy_conservation() {
+        let mut init = HashMap::new();
+        init.insert("Compiler".to_string(), fake_counter("Compiler", 1_000_000, true));
+        let mut tracker = AppEnergyTracker::from_initial(init, 45.0);
+
+        let mut next = HashMap::new();
+        next.insert("Compiler".to_string(), fake_counter("Compiler", 3_500_000, true));
+        let (deltas, dt) = tracker.compute_delta_from_snapshots(
+            next,
+            SampleInput {
+                raw_dt_secs: 5.0,
+                slept_delta_secs: 0.0,
+                power_w: 14.0,
+                energy_full_wh: 60.0,
+                is_discharging: true,
+                raw_display_w: 2.0,
+                rapl_power_w: None,
+                hwmon_power_w: Some(7.5),
+                cpu_w_per_core: 8.0,
+                baseline_max_w: 1.5,
+                rapl_idle_floor_w: 2.5,
+            },
+        );
+
+        let soc = deltas
+            .iter()
+            .find(|d| d.app_name == "SoC & Hardware Idle (measured)")
+            .expect("expected measured SoC idle floor row");
+        let unattr = deltas
+            .iter()
+            .find(|d| d.app_name == "Unattributed / Hardware & Idle")
+            .expect("expected residual unattributed row");
+
+        assert_eq!(soc.category, "System");
+        assert_eq!(soc.confidence, Confidence::MeasuredTotalModelledSplit);
+        assert!((soc.live_power_w - 2.5).abs() < 1e-6);
+        assert_eq!(unattr.confidence, Confidence::Estimated);
+        // 14.0W total - 2.0W display - 5.0W compiler - 2.5W SoC floor = 4.5W residual
+        assert!((unattr.live_power_w - 4.5).abs() < 1e-6);
+
+        let sum_wh: f64 = deltas.iter().map(|d| d.energy_wh).sum();
+        let battery_wh = 14.0 * (dt / 3600.0);
+        assert!(
+            (sum_wh - battery_wh).abs() < 1e-6 && sum_wh <= battery_wh + 1e-9,
+            "energy conservation violated: sum={sum_wh} battery={battery_wh}"
+        );
+    }
+
+    #[test]
+    fn ac_mode_reports_live_watts_with_zero_battery_drain() {
+        let mut init = HashMap::new();
+        init.insert("Compiler".to_string(), fake_counter("Compiler", 1_000_000, true));
+        let mut tracker = AppEnergyTracker::from_initial(init, 45.0);
+
+        // 1. AC with hardware telemetry (hwmon PPT)
+        let mut next1 = HashMap::new();
+        next1.insert("Compiler".to_string(), fake_counter("Compiler", 3_500_000, true));
+        let (deltas_hw, _) = tracker.compute_delta_from_snapshots(
+            next1,
+            SampleInput {
+                raw_dt_secs: 5.0,
+                slept_delta_secs: 0.0,
+                power_w: 0.0,
+                energy_full_wh: 60.0,
+                is_discharging: false,
+                raw_display_w: 2.0,
+                rapl_power_w: None,
+                hwmon_power_w: Some(12.0),
+                cpu_w_per_core: 8.0,
+                baseline_max_w: 1.5,
+                rapl_idle_floor_w: 2.0,
+            },
+        );
+        let comp_hw = deltas_hw.iter().find(|d| d.app_name == "Compiler").unwrap();
+        assert_eq!(comp_hw.energy_wh, 0.0);
+        assert_eq!(comp_hw.battery_pct, 0.0);
+        assert!((comp_hw.live_power_w - 10.0).abs() < 1e-6);
+        assert_eq!(comp_hw.confidence, Confidence::MeasuredTotalModelledSplit);
+
+        // 2. AC without hardware telemetry (falls back to CPU model)
+        let mut next2 = HashMap::new();
+        next2.insert("Compiler".to_string(), fake_counter("Compiler", 6_000_000, true));
+        let (deltas_mod, _) = tracker.compute_delta_from_snapshots(
+            next2,
+            SampleInput {
+                raw_dt_secs: 5.0,
+                slept_delta_secs: 0.0,
+                power_w: 0.0,
+                energy_full_wh: 60.0,
+                is_discharging: false,
+                raw_display_w: 2.0,
+                rapl_power_w: None,
+                hwmon_power_w: None,
+                cpu_w_per_core: 8.0,
+                baseline_max_w: 1.5,
+                rapl_idle_floor_w: 2.0,
+            },
+        );
+        let comp_mod = deltas_mod.iter().find(|d| d.app_name == "Compiler").unwrap();
+        assert_eq!(comp_mod.energy_wh, 0.0);
+        assert_eq!(comp_mod.battery_pct, 0.0);
+        // 2.5s / 5.0s = 0.5 core * 8.0 W/core = 4.0 W
+        assert!((comp_mod.live_power_w - 4.0).abs() < 1e-6);
+        assert_eq!(comp_mod.confidence, Confidence::Modelled);
     }
 }
