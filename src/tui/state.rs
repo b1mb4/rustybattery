@@ -512,7 +512,8 @@ impl AppUi {
         self.spiking_apps = self
             .spike_streak
             .iter()
-            .filter_map(|(name, &count)| (count >= 2).then(|| name.clone()))
+            .filter(|(_, &count)| count >= 2)
+            .map(|(name, _)| name.clone())
             .collect();
     }
 
